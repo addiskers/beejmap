@@ -121,7 +121,7 @@ body{font-family:'DM Sans',system-ui,sans-serif;background:var(--bg);color:var(-
 .lgd .bar div{flex:1}
 .lgd .lbl{display:flex;justify-content:space-between;font-size:7px;color:var(--t3)}
 .leaflet-control-zoom a{background:var(--s1)!important;color:var(--tx)!important;border-color:var(--bd)!important;width:24px!important;height:24px!important;line-height:24px!important;font-size:12px!important}
-.leaflet-control-attribution{display:none!important}
+.leaflet-control-attribution{background:transparent!important;color:rgba(148,163,184,.55)!important;font-size:8px!important;padding:0 4px!important}.leaflet-control-attribution a{color:inherit!important}
 
 /* RIGHT PANEL */
 .sr{width:340px;flex-shrink:0;background:var(--s1);border-left:1px solid var(--bd);overflow-y:auto}
@@ -1272,9 +1272,15 @@ function calcAll(){D.forEach(function(d){d.pri=calcPri(d)})}
 
 // ══════ MAP ══════
 function initMap(){
-  map=L.map('map',{center:[25.6,85.5],zoom:7,zoomControl:true,attributionControl:false});
-  var dark=L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{maxZoom:19,opacity:.6}).addTo(map);
-  var sat=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,opacity:.8});
+  map=L.map('map',{center:[25.6,85.5],zoom:7,zoomControl:true,attributionControl:true});
+  map.attributionControl.setPrefix(false);
+  // Keyless basemaps (CARTO now watermarks tiles requested without an API key)
+  var ESRI='https://server.arcgisonline.com/ArcGIS/rest/services/';
+  var dark=L.layerGroup([
+    L.tileLayer(ESRI+'Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',{maxZoom:16,opacity:.75,attribution:'Esri, HERE, Garmin, © OpenStreetMap contributors'}),
+    L.tileLayer(ESRI+'Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',{maxZoom:16,opacity:.6})
+  ]).addTo(map);
+  var sat=L.tileLayer(ESRI+'World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,opacity:.8,attribution:'Esri, Maxar, Earthstar Geographics'});
   L.control.layers({'Dark':dark,'Satellite':sat},null,{position:'topright',collapsed:true}).addTo(map);
   render();
   try{map.fitBounds(L.geoJSON(BIHAR_GEO).getBounds(),{padding:[8,8]})}catch(e){}
