@@ -3630,6 +3630,7 @@ function initMap(){
   ]).addTo(map);
   var sat=L.tileLayer(ESRI+'World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,opacity:.8,attribution:'Esri, Maxar, Earthstar Geographics'});
   L.control.layers({'Dark':dark,'Satellite':sat},null,{position:'topright',collapsed:true}).addTo(map);
+  BASE={dark:dark,sat:sat};map.on('zoomend',function(){if(BASE._auto&&map.getZoom()<13)brbnImagery(false)});
   render();
   try{map.fitBounds(L.geoJSON(BIHAR_GEO).getBounds(),{padding:[8,8]})}catch(e){}
 }
@@ -4104,9 +4105,9 @@ var GR_STAGES=[
   {k:'prc',n:'Processed & sampled',a:'BRBN · BSSOCA',s:'Processing · sample drawal'},
   {k:'stl',n:'STL test passed',a:'State Seed Testing Lab',s:'Seed testing result'},
   {k:'tag',n:'Tagged + QR issued',a:'BSSOCA',s:'Certification tag · QR'},
-  {k:'dsp',n:'FPO → farmer sale',a:'BRBN → FPO / PACS → farmer',s:'FPO receipt scan · farmer sale (DBT)'}
+  {k:'dsp',n:'Distributed to farmers',a:'BRBN → counter / dealer / FPO → farmer',s:'Sale point stock · farmer sale (DBT)'}
 ];
-var GR_GROUPS=[{n:'Registered',c:'#94a3b8',s:[0,1]},{n:'In field',c:'#22c55e',s:[2,3,4]},{n:'At BRBN plant',c:'#f59e0b',s:[5,6]},{n:'STL / tagged',c:'#a78bfa',s:[7,8]},{n:'At FPO / sold',c:'#06b6d4',s:[9]}];
+var GR_GROUPS=[{n:'Registered',c:'#94a3b8',s:[0,1]},{n:'In field',c:'#22c55e',s:[2,3,4]},{n:'At BRBN plant',c:'#f59e0b',s:[5,6]},{n:'STL / tagged',c:'#a78bfa',s:[7,8]},{n:'Distributed',c:'#06b6d4',s:[9]}];
 var GR_PROG={
   R26:{n:'Rabi 2026-27 seed production',short:'Rabi 26-27',season:'Rabi 2026-27',c:'#22c55e'},
   K26:{n:'Kharif 2026 paddy seed (incl. PACS pilot)',short:'Kharif 26',season:'Kharif 2026',c:'#f59e0b'},
@@ -4157,6 +4158,41 @@ function grMsp(g){
   return REF.msp_other.mustard_rms2728;
 }
 
+// Seed hand-over, KML field, satellite model (separate RNG so existing records stay stable)
+var GR_SEEDRATE={wheat:100,paddy:25,lentil:40,gram:80,mustard:5}; // kg/ha, seed-production plots
+var GR_SRCPRICE={wheat:55,paddy:65,lentil:120,gram:95,mustard:160}; // ₹/kg source seed (indicative, configurable)
+var GR_ISO={wheat:[3,3],paddy:[3,3],lentil:[10,5],gram:[10,5],mustard:[100,50]}; // isolation m [foundation, certified] — IMSCS, configurable
+var GR_NDVI={wheat:{pk:.78,das:75},paddy:{pk:.82,das:70},lentil:{pk:.60,das:70},gram:{pk:.62,das:70},mustard:{pk:.70,das:55}};
+function grEnrich(g){
+  var r=grRng(grHash('brbn2'+g.id)),cm=GR_CROPS[g.crop];
+  g.kmlArea=Math.round(g.area*(0.94+r()*0.1)*100)/100;g.kmlSrc='demo';g.kmlDate=grAdd(g.plan[0],2+Math.floor(r()*8));
+  g.seedRate=GR_SEEDRATE[g.crop];g.seedReq=Math.round(g.kmlArea*g.seedRate);
+  var dev=r()<.12?(r()<.5?0.72+r()*0.08:1.2+r()*0.1):0.95+r()*0.08;
+  g.seedIssued=Math.round(g.seedReq*dev);g.seedIssueDate=g.plan[1];
+  var cr=r();g.seedCostMode=cr<.35?'Free':cr<.7?'Subsidised 50%':'Deducted from buy-back';
+  g.seedPrice=GR_SRCPRICE[g.crop];
+  g.seedCost=g.seedCostMode==='Free'?0:Math.round(g.seedIssued*g.seedPrice*(g.seedCostMode==='Free'?0:g.seedCostMode.indexOf('50')>=0?0.5:1));
+  g.moist=Math.round((9.8+r()*3)*10)/10;
+  g.sowDet=g.notSown?null:grAdd(g.sow,8+Math.floor(r()*7));
+  g.stressDas=(g.prog==='R26'?r()<.13:r()<.15)?20+Math.floor(r()*15):0;
+  g.stressK=0.62+r()*0.12;g.ndviSeed=grHash('nd'+g.id);
+  var iso={mustard:.3,lentil:.08,gram:.08,wheat:.05,paddy:.1}[g.crop];
+  if(!g.notSown&&r()<iso){var req=GR_ISO[g.crop][g.cls==='Foundation'?0:1];g.iso={req:req,dist:Math.max(1,Math.round(req*(0.25+r()*0.5))),brg:Math.floor(r()*360)}}
+  if(g.payAmt){g.deduct=g.seedCostMode==='Deducted from buy-back'?g.seedCost:0;g.netPay=g.payAmt-g.deduct}
+}
+function ndviExp(g,das){var c=GR_NDVI[g.crop],hv=GR_CROPS[g.crop].hv;if(das<0)return .14;var rise=1/(1+Math.exp(-(das-c.das*0.5)/(c.das*0.12))),fall=1/(1+Math.exp((das-(hv-18))/7));return Math.round((0.14+(c.pk-0.14)*rise*fall)*100)/100}
+function ndviSeries(g){
+  if(g._nd)return g._nd;
+  var end=g.plan[5]<GR_ASOF?g.plan[5]:GR_ASOF,rnd=grRng(g.ndviSeed),pts=[];
+  if(g.notSown){for(var t0=grAdd(g.kmlDate,0);t0<=GR_ASOF;t0=grAdd(t0,5))pts.push({d:t0,das:-1,v:Math.round((0.13+rnd()*0.04)*100)/100,e:.14,cl:false});g._nd=pts;return pts}
+  for(var t=grAdd(g.sow,-10);t<=end;t=grAdd(t,5)){
+    var das=grDays(g.sow,t),e=ndviExp(g,das),m=t.getMonth(),cl=(m>=6&&m<=8)?rnd()<.55:rnd()<.12;
+    var v=e*(1+(rnd()-.5)*0.08);if(g.stressDas&&das>=g.stressDas)v*=g.stressK+(g.prog==='R26'?0:Math.min(.3,(das-g.stressDas)/120));
+    pts.push({d:t,das:das,v:Math.round(Math.max(.1,Math.min(.92,v))*100)/100,e:e,cl:cl});
+  }
+  g._nd=pts;return pts;
+}
+function ndviNow(g){var s=ndviSeries(g).filter(function(p){return!p.cl});var p=s[s.length-1];if(!p)return null;var st=p.das<0?'bare':p.v<p.e*0.8?'stress':p.v<p.e*0.9?'watch':'healthy';return{v:p.v,e:p.e,d:p.d,das:p.das,st:st}}
 function grMake(d,d3,prog,sq,bIdx,rnd){
   var A=GR_ASOF,r=rnd(),crop;
   if(prog==='R26')crop=r<.55?'wheat':r<.72?'lentil':r<.84?'gram':'mustard';
@@ -4221,7 +4257,7 @@ function grMake(d,d3,prog,sq,bIdx,rnd){
   var sr=rnd();g.sync=sr<.8?'synced':sr<.92?'pending':'error';
   if(g.sync==='error'){g.syncErr=rnd()<.6?'AgriStack Farmer ID not seeded':'Source seed lot not found in SATHI';if(g.syncErr.indexOf('AgriStack')===0)g.fid=''}
   g.syncAt=g.sync==='synced'?grAdd(A,-Math.floor(rnd()*6)):null;
-  grAlerts(g);
+  grEnrich(g);grAlerts(g);
   return g;
 }
 function grAlerts(g){
@@ -4232,6 +4268,12 @@ function grAlerts(g){
     else if(g.stage<2&&grDays(g.sow,A)>20)al.push({sev:'low',t:'Sowing report due — file with BSSOCA'});
     if(g.stage===2&&grDays(A,g.plan[3])<=10)al.push({sev:'low',t:'FI-1 due by '+grFmt(g.plan[3])+' — schedule BSSOCA inspector'});
   }
+  if(g.prog==='R26'&&!g.notSown){
+    var nn=ndviNow(g);if(nn&&nn.st==='stress')al.push({sev:'high',t:'Satellite: NDVI '+nn.v.toFixed(2)+' vs '+nn.e.toFixed(2)+' expected at '+nn.das+' DAS — crop stress, schedule field visit'});
+    else if(nn&&nn.st==='watch')al.push({sev:'low',t:'Satellite: NDVI slightly below expected ('+nn.v.toFixed(2)+' vs '+nn.e.toFixed(2)+')'});
+    if(g.iso)al.push({sev:'high',t:'Isolation risk: same-crop field of another/unknown variety '+g.iso.dist+' m from boundary (min '+g.iso.req+' m)'});
+  }
+  if(g.prog==='R26'&&g.seedIssued&&Math.abs(g.seedIssued/g.seedReq-1)>0.15)al.push({sev:'med',t:'Seed issued '+g.seedIssued+' kg vs '+g.seedReq+' kg needed for '+g.kmlArea+' ha (KML) — '+(g.seedIssued>g.seedReq?'over':'under')+'-issue'});
   if(g.bad===4)al.push({sev:'high',t:'Field rejected at FI-2 (off-types / isolation) — raw seed not eligible'});
   if(g.bad===7)al.push({sev:'high',t:'STL germination '+g.germ+'% below IMSCS '+cm.germ+'% — lot rejected / re-test'});
   if(g.payDays>30)al.push({sev:'med',t:'Grower payment pending '+g.payDays+' days (₹'+grN(g.payAmt)+')'});
@@ -4387,20 +4429,18 @@ function grTimeline(g){
     if(i===6&&g.procQ&&i<=g.stage)note=g.procQ+' q after processing · lot '+(g.lot||'');
     if(i===7&&cls==='dn')note='Germination '+g.germ+'% · purity '+g.purity+'%';
     if(i===8&&g.tag)note=g.tagColour+' tag '+g.tag;
-    if(i===9&&g.prog==='R25'){var _ds=grDistrib(g);note='via '+_ds.allocs.map(function(x){return x.type+' '+x.id}).join(' + ')+' · '+grN(_ds.sold)+' of '+grN(_ds.bags)+' bags sold · ~'+grN(g.farmers)+' farmers'}
-    if(i===9&&g.prog==='K26'&&g.tag){var _dk=grDistrib(g);if(_dk&&_dk.allocs[0])note='planned → '+_dk.allocs[0].id+' ('+grN(_dk.bags)+' bags)'}
+    if(i===9&&g.prog==='R25'){var _ds=grDistrib(g);note='via '+_ds.allocs.map(function(x){return x.type+' '+x.id}).join(' + ')+' · '+_ds.soldQ+' of '+_ds.q+' q sold · ~'+grN(g.farmers)+' farmers'}
+    if(i===9&&g.prog==='K26'&&g.tag){var _dk=grDistrib(g);if(_dk)note='planned → '+_dk.allocs.map(function(x){return x.type}).join(', ')+' for Kharif 2027'}
     h+='<div class="it '+cls+'"><div style="display:flex;justify-content:space-between;gap:6px"><b>'+(i+1)+'. '+s.n+'</b><span style="color:var(--t3);font-size:8px;white-space:nowrap">'+when+'</span></div><div style="font-size:8px;color:var(--t3)">'+s.a+' · SATHI: '+s.s+(note?' · <span style="color:var(--t2)">'+note+'</span>':'')+'</div></div>';
   });
   return h+'</div>';
 }
-function grFpoLine(g,bag){
+function grFpoLine(g){
   var ds=g.tag?grDistrib(g):null;if(!ds)return'';
-  var s='<br><b>FPO / channel:</b> '+ds.allocs.map(function(x){return x.type+' '+x.id+' ('+x.block+')'}).join(', ')+(ds.planned?' — planned':'');
-  if(bag){var b=bagInfo(g,bag);s+=b?'<br><b>Bag B'+grPad(bag,4)+':</b> '+(b.sold?'sold to farmer '+b.fid+' on '+grFmt(b.date)+' · DBT '+(b.dbt?'credited':'pending'):'in stock at '+b.alloc.id):'<br><b style="color:var(--rd)">Bag B'+grPad(bag,4)+' not in this lot ('+ds.bags+' bags) — possible fake label</b>'}
-  return s;
+  return'<br><b>Sale points:</b> '+ds.allocs.map(function(x){return x.type+' '+x.id+' ('+x.block+')'}).join(', ')+(ds.planned?' — planned for Kharif 2027':'');
 }
-function grTraceMini(g,bag){
-  return'<div style="padding:8px;background:rgba(6,182,212,.06);border:1.5px solid rgba(6,182,212,.25);border-radius:8px;margin-bottom:6px;font-size:9px;line-height:1.7"><div style="font-weight:800;color:#06b6d4;margin-bottom:2px">🔗 SATHI chain — grower to bag</div><b>Grower:</b> '+g.id+' · '+g.block+' block, '+g.dn+'<br><b>Source:</b> '+g.srcCls+' seed '+g.srcLot+'<br><b>Field inspections:</b> '+(g.stage>=4?grFmt(g.plan[3])+' · '+grFmt(g.plan[4]):g.stage>=3?grFmt(g.plan[3]):'pending')+'<br><b>STL:</b> '+(g.stage>=7?'germination '+g.germ+'% · purity '+g.purity+'%':g.bad===7?'<span style="color:var(--rd)">failed — '+g.germ+'%</span>':'pending')+'<br><b>Tag:</b> '+(g.tag?g.tagColour+' · '+g.tag:'not issued')+grFpoLine(g,bag)+'<div style="margin-top:4px"><button class="gr-btn" onclick="openGrower(\''+g.id+'\')">Open full trace</button></div></div>';
+function grTraceMini(g){
+  return'<div style="padding:8px;background:rgba(6,182,212,.06);border:1.5px solid rgba(6,182,212,.25);border-radius:8px;margin-bottom:6px;font-size:9px;line-height:1.7"><div style="font-weight:800;color:#06b6d4;margin-bottom:2px">🔗 SATHI chain — grower to bag</div><b>Grower:</b> '+g.id+' · '+g.block+' block, '+g.dn+'<br><b>Source:</b> '+g.srcCls+' seed '+g.srcLot+'<br><b>Field inspections:</b> '+(g.stage>=4?grFmt(g.plan[3])+' · '+grFmt(g.plan[4]):g.stage>=3?grFmt(g.plan[3]):'pending')+'<br><b>STL:</b> '+(g.stage>=7?'germination '+g.germ+'% · purity '+g.purity+'%':g.bad===7?'<span style="color:var(--rd)">failed — '+g.germ+'%</span>':'pending')+'<br><b>Tag:</b> '+(g.tag?g.tagColour+' · '+g.tag:'not issued')+grFpoLine(g)+'<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">'+(g.tag?'<button class="gr-btn pri" onclick="farmerPage(\''+g.lot+'\')">📱 Farmer page</button>':'')+'<button class="gr-btn" onclick="brbnOpenGrower(\''+g.id+'\')">Seed chain (BRBN)</button></div></div>';
 }
 function sathiPayload(g){
   var P=g.plan,ok=function(i){return i<=g.stage&&!(g.notSown&&i>=2)};
@@ -4413,8 +4453,11 @@ function sathiPayload(g){
     processing:{raw_seed_q:ok(5)&&g.rawQ?g.rawQ:'',seed_lot_no:g.lot||'',processed_q:ok(6)&&g.procQ?g.procQ:''},
     lab_test:{germination_pct:(ok(7)||g.bad===7)?g.germ:'',physical_purity_pct:(ok(7)||g.bad===7)?g.purity:'',result:g.bad===7?'failed':ok(7)?'passed':''},
     certification:{tag_no:g.tag||'',tag_colour:g.tag?g.tagColour:'',valid_until:g.validTill?grISO(g.validTill):'',qr_payload:g.tag?'BRBN|'+g.lot+'|'+g.tag:''},
-    distribution:(function(){var ds=g.tag?grDistrib(g):null;return{dispatch_date:ok(9)?grISO(P[9]):'',bags_total:ds?ds.bags:'',bag_kg:ds?ds.kg:'',bag_qr_prefix:ds?'BRBN:'+g.lot+'/B':'',qty_dispatched_q:g.dispQ||'',qty_sold_q:g.soldQ||'',
-      channels:ds?ds.allocs.map(function(x){return{type:x.type,code:x.id,block:x.block,bags:x.bags,bag_range:'B'+grPad(x.from,4)+'-B'+grPad(x.to,4),dispatch_date:x.planned?'':grISO(x.disp),receipt_scan_date:x.rcv?grISO(x.rcv):'',bags_sold:x.sold,farmers:x.farmers,status:x.planned?'planned':'received'}}):[]}})(),
+    seed_issue:{source_lot:g.srcLot,class:g.srcCls,qty_issued_kg:g.seedIssued,qty_required_kg:g.seedReq,date:grISO(g.seedIssueDate),cost_recovery:g.seedCostMode,cost_inr:g.seedCost},
+    field:{kml_source:g.kmlSrc,kml_area_ha:g.kmlArea,declared_area_ha:g.area,boundary_geojson:g.field?{type:'Polygon',coordinates:[g.field.map(function(p){return[Math.round(p[1]*1e6)/1e6,Math.round(p[0]*1e6)/1e6]}).concat([[Math.round(g.field[0][1]*1e6)/1e6,Math.round(g.field[0][0]*1e6)/1e6]])]}:''},
+    satellite:(function(){var n=ndviNow(g);return{sowing_detected:g.sowDet?grISO(g.sowDet):'',ndvi_latest:n?n.v:'',ndvi_expected:n?n.e:'',status:n?n.st:'',isolation_risk_m:g.iso?g.iso.dist:''}})(),
+    distribution:(function(){var ds=g.tag?grDistrib(g):null;return{lot_qr:g.tag?'BRBN:'+g.lot:'',dispatch_date:ok(9)?grISO(P[9]):'',qty_dispatched_q:g.dispQ||'',qty_sold_q:g.soldQ||'',
+      channels:ds?ds.allocs.map(function(x){return{type:x.type,code:x.id,block:x.block,qty_q:x.q,dispatch_date:x.planned?'':grISO(x.disp),qty_sold_q:x.soldQ,farmers:x.farmers,status:x.planned?'planned':'received'}}):[]}})(),
     current_stage:GR_STAGES[g.stage].k,sync_status:g.sync
   };
 }
@@ -4439,7 +4482,7 @@ function renderGrowerDetail(gid){
   if(g.lot)h+='<b>Seed lot:</b> <span style="font-family:monospace">'+g.lot+'</span>'+(g.validTill?' · valid until '+grFmt(g.validTill):'')+'<br>';
   if(g.payAmt)h+='<b>Procurement:</b> '+g.rawQ+' q × ₹'+grN(grMsp(g))+' MSP + '+Math.round(GR_PREMIUM*100)+'% premium = <b>₹'+grN(g.payAmt)+'</b> '+(g.paid?'<span style="color:var(--gn)">paid (PFMS)</span>':'<span style="color:var(--or)">pending '+g.payDays+' days</span>')+'<br>';
   h+='</div></div>';
-  if(g.tag){var _gd=grDistrib(g);h+='<div class="sc"><div style="display:flex;gap:8px;align-items:center">'+qrSVG('BRBN:'+g.lot,70)+'<div style="flex:1;font-size:9px;line-height:1.6"><b>Lot QR</b> · '+(_gd?grN(_gd.bags)+' bag QRs (B0001–B'+grPad(_gd.bags,4)+', '+_gd.kg+' kg)':'')+'<br>'+(_gd?_gd.allocs.map(function(x){return(x.planned?'planned → ':'→ ')+x.type+' '+x.id}).join('<br>'):'')+'<div style="margin-top:4px"><button class="gr-btn pri" onclick="brbnOpen(\''+g.lot+'\')">🔗 Full QR trace (BRBN)</button></div></div></div></div>'}
+  h+='<div class="sc"><div style="display:flex;gap:8px;align-items:center">'+(g.tag?'<div style="cursor:zoom-in" onclick="qrZoom(\'BRBN:'+g.lot+'\')">'+qrSVG('BRBN:'+g.lot,70)+'</div>':'')+'<div style="flex:1;font-size:9px;line-height:1.6"><b>BRBN seed chain</b> — seed issued, KML field, satellite watch, buy-back, distribution'+(g.tag?'<br>Lot QR '+g.lot:'')+'<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap"><button class="gr-btn pri" onclick="brbnOpenGrower(\''+g.id+'\')">🛰 Open in BRBN Tracker</button>'+(g.tag?'<button class="gr-btn" onclick="farmerPage(\''+g.lot+'\')">📱 Farmer page</button>':'')+'</div></div></div></div>';
   if(g.alerts.length){h+='<div class="sc"><div class="sh">Alerts</div>';g.alerts.forEach(function(a){var col=a.sev==='high'?'var(--rd)':a.sev==='med'?'var(--or)':'var(--t3)';h+='<div class="ic" style="border-left:3px solid '+col+';font-size:9px">'+a.t+'</div>'});h+='</div>'}
   h+='<div class="sc"><div class="sh">SATHI trace — seed chain</div>'+grTimeline(g)+'</div>';
   var miss=sathiValidate(g);
@@ -4476,7 +4519,7 @@ function renderGrowerState(){
   grSetRight(h);GR_KEEP_SCROLL=false;
 }
 function sathiFlow(){
-  var N=[['AgriStack','Farmer ID + land'],['BRBN','grower & plot'],['SATHI · BSSOCA','registration · FI'],['BRBN plant','processing'],['STL','germination'],['Tag + QR','lot identity'],['FPO / PACS','receipt scan'],['Farmer','bag QR · DBT']];
+  var N=[['AgriStack','Farmer ID + land'],['BRBN','seed to grower'],['KML + satellite','field watch'],['SATHI · BSSOCA','inspection'],['BRBN buy-back','processing · STL'],['Lot QR','tag'],['Counter / dealer / FPO','sale'],['Farmer','scan · DBT']];
   return'<div class="gr-flow">'+N.map(function(n,i){return(i?'<span class="ar">→</span>':'')+'<div class="nd">'+n[0]+'<div style="font-weight:400;color:var(--t3)">'+n[1]+'</div></div>'}).join('')+'</div>';
 }
 
@@ -4534,8 +4577,11 @@ var SATHI_MAP=[
   ['raw_seed_q · seed_lot_no','Processing','lot creation','BRBN plant'],
   ['germination · purity','Seed testing','STL result','State Seed Testing Lab'],
   ['tag_no · valid_until · qr','Certification','tag, validity, QR','BSSOCA'],
-  ['channels[] (FPO/PACS code, bag range)','Sale / distribution','dealer/FPO stock, receipt','dispatch challan + FPO scan'],
-  ['bags_sold · farmer (AgriStack)','Sale / distribution','farmer sale, DBT','FPO PoS / DBT Agriculture']
+  ['seed_issue (lot, kg, cost)','Source seed','issue to grower','BRBN issue register'],
+  ['field.boundary_geojson (KML)','Field registration','plot boundary, area','grower KML / BAO survey'],
+  ['satellite (NDVI, isolation)','Field monitoring','crop health evidence','Sentinel-2 / BeejaMap'],
+  ['channels[] (counter / dealer / FPO)','Sale / distribution','sale-point stock','dispatch challan'],
+  ['qty_sold · farmers','Sale / distribution','farmer sale, DBT','sale-point PoS / DBT Agriculture']
 ];
 function renderSathiPanel(){
   getGrowers();var a=grState(),h='';
@@ -4562,10 +4608,10 @@ function renderSathiPanel(){
 }
 function grExportCSV(distId){
   getGrowers();var L=distId?(GR_BY_DIST[distId]||[]):GROWERS;
-  var cols=['brbn_grower_id','sathi_registration_no','agristack_farmer_id_masked','state','district','block','village_cluster','programme','season','crop','variety','class_produced','source_seed_class','source_lot_no','area_ha','sowing_date','fi1_date','fi2_date','fi2_result','raw_seed_q','seed_lot_no','processed_q','germination_pct','purity_pct','stl_result','tag_no','tag_colour','valid_until','dispatch_date','dealer_code','fpo_channels','bags_total','qty_sold_q','current_stage','sathi_sync_status'];
+  var cols=['brbn_grower_id','sathi_registration_no','agristack_farmer_id_masked','state','district','block','village_cluster','programme','season','crop','variety','class_produced','source_seed_class','source_lot_no','area_ha','sowing_date','fi1_date','fi2_date','fi2_result','raw_seed_q','seed_lot_no','processed_q','germination_pct','purity_pct','stl_result','tag_no','tag_colour','valid_until','kml_area_ha','seed_issued_kg','seed_cost_recovery','ndvi_latest','ndvi_status','dispatch_date','dealer_code','sale_points','qty_sold_q','current_stage','sathi_sync_status'];
   var q=function(v){v=v===undefined||v===null?'':String(v);return/[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
   var rows=[cols.join(',')];
-  L.forEach(function(g){var p=sathiPayload(g);rows.push([g.id,g.sathi,g.fid,'Bihar',g.dn,g.block,g.vc,p.production.programme,p.production.season,p.production.crop,g.variety,g.cls,g.srcCls,g.srcLot,g.area,p.production.sowing_date,p.field_inspections[0].date,p.field_inspections[1].date,p.field_inspections[1].result,p.processing.raw_seed_q,g.lot||'',p.processing.processed_q,p.lab_test.germination_pct,p.lab_test.physical_purity_pct,p.lab_test.result,g.tag||'',p.certification.tag_colour,p.certification.valid_until,p.distribution.dispatch_date,g.dealer||'',p.distribution.channels.map(function(x){return x.type+':'+x.code+':'+x.bags}).join(' | '),p.distribution.bags_total,g.soldQ||'',GR_STAGES[g.stage].k,g.sync].map(q).join(','))});
+  L.forEach(function(g){var p=sathiPayload(g);rows.push([g.id,g.sathi,g.fid,'Bihar',g.dn,g.block,g.vc,p.production.programme,p.production.season,p.production.crop,g.variety,g.cls,g.srcCls,g.srcLot,g.area,p.production.sowing_date,p.field_inspections[0].date,p.field_inspections[1].date,p.field_inspections[1].result,p.processing.raw_seed_q,g.lot||'',p.processing.processed_q,p.lab_test.germination_pct,p.lab_test.physical_purity_pct,p.lab_test.result,g.tag||'',p.certification.tag_colour,p.certification.valid_until,g.kmlArea,g.seedIssued,g.seedCostMode,p.satellite.ndvi_latest,p.satellite.status,p.distribution.dispatch_date,g.dealer||'',p.distribution.channels.map(function(x){return x.type+':'+x.code+':'+x.qty_q+'q'}).join(' | '),g.soldQ||'',GR_STAGES[g.stage].k,g.sync].map(q).join(','))});
   try{
     var blob=new Blob(['﻿'+rows.join('\n')],{type:'text/csv'}),a=document.createElement('a');
     a.href=URL.createObjectURL(blob);a.download='BRBN_SATHI_growers_'+(distId||'bihar')+'_'+grISO(new Date())+'.csv';
@@ -4683,73 +4729,109 @@ function decExtras(d,r,c){
   return h;
 }
 
-// ══════ BRBN QR TRACEABILITY — grower → BRBN plant → STL/tag → FPO → farmer ══════
-// Bag-level QR: payload "BRBN:<lot>/B<nnnn>". Distribution channels (FPO / PACS / dealer) are a
-// deterministic demo set keyed by IDs; replace getFPOs()/grDistrib() with BRBN dispatch + FPO receipt data.
+// ══════ BRBN SEED CHAIN — grower enrolment + KML → source seed → satellite watch → buy-back → lot QR → distribution → farmer scan ══════
+// Demo records are deterministic and ID-keyed. Replace with: BRBN grower register + uploaded KMLs, seed-issue register,
+// Sentinel-2 NDVI per field (GEE / Sentinel Hub), buy-back & PFMS records, dispatch challans and sale-point PoS.
 var BAG_KG={wheat:40,lentil:20,gram:30,mustard:2,paddy:30};
+var BASE=null,BRBN_STEP=-1,BRBN_REG=null,BRBN_FIELD_LYR=null;
+var BR_STEPS=[
+  {n:'Enrolled · KML field',ic:'📝',c:'#94a3b8'},
+  {n:'Source seed issued',ic:'🌱',c:'#a3e635'},
+  {n:'Growing · satellite watch',ic:'🛰',c:'#22c55e'},
+  {n:'Bought back by BRBN',ic:'🏭',c:'#f59e0b'},
+  {n:'Tested · lot QR',ic:'🏷',c:'#a78bfa'},
+  {n:'Distributed to farmers',ic:'🚚',c:'#06b6d4'}
+];
+var SAT_COL={healthy:'#10b981',watch:'#f59e0b',stress:'#ef4444',bare:'#94a3b8',season:'#a78bfa'};
+function brStep(g){return g.stage>=9?5:g.stage>=7?4:g.stage>=5?3:(g.stage>=2||(g.stage>=1&&!g.notSown&&g.sowDet&&g.sowDet<=GR_ASOF))?2:g.stage>=1?1:0}
+function brSat(g){if(g.stage>=5||g.bad>=0)return{st:'season',n:ndviNow(g)};var n=ndviNow(g);return{st:n?n.st:'bare',n:n}}
+function brSatPill(g){var s=brSat(g),lab={healthy:'healthy',watch:'watch',stress:'stress',bare:'no green-up',season:'season done'}[s.st];return grPill('🛰 '+lab+(s.n&&s.st!=='bare'&&s.st!=='season'?' '+s.n.v.toFixed(2):''),SAT_COL[s.st])}
+
+// ── FPOs (one of three sale channels)
 var FPOS=null,FPO_BY_ID={},FPO_BY_DIST={};
 function getFPOs(){
   if(FPOS)return FPOS;getGrowers();FPOS=[];
   D.forEach(function(d){
     var rnd=grRng(grHash('fpo-'+d.id)),d3=grD3(d.id),bl=BLOCKS[d.id]||[],n=3+Math.floor(rnd()*3),list=[];
-    for(var i=0;i<n;i++){
-      var bIdx=bl.length?Math.floor(rnd()*bl.length):-1;
-      var f={id:'FPO-'+d3+'-'+grPad(10+Math.floor(rnd()*80)+i*100,3),d:d.id,dn:d.n,bIdx:bIdx,block:bIdx>=0?bl[bIdx]:'—',members:300+Math.floor(rnd()*1200),women:Math.round(20+rnd()*45)};
-      list.push(f);FPOS.push(f);FPO_BY_ID[f.id]=f;
-    }
+    for(var i=0;i<n;i++){var bIdx=bl.length?Math.floor(rnd()*bl.length):-1;var f={id:'FPO-'+d3+'-'+grPad(10+Math.floor(rnd()*80)+i*100,3),d:d.id,dn:d.n,bIdx:bIdx,block:bIdx>=0?bl[bIdx]:'—',members:300+Math.floor(rnd()*1200),women:Math.round(20+rnd()*45)};list.push(f);FPOS.push(f);FPO_BY_ID[f.id]=f}
     FPO_BY_DIST[d.id]=list;
   });
   return FPOS;
 }
 function fpoPlace(f){if(!f.ll)f.ll=grPlace({id:f.id+'#',d:f.d,bIdx:f.bIdx});return f.ll}
+
+// ── KML field geometry
+function polyAreaHa(pts){
+  if(!pts||pts.length<3)return 0;var R=6378137,s=0,rad=Math.PI/180;
+  for(var i=0;i<pts.length;i++){var a=pts[i],b=pts[(i+1)%pts.length];s+=(b[1]-a[1])*rad*(2+Math.sin(a[0]*rad)+Math.sin(b[0]*rad))}
+  return Math.abs(s*R*R/2)/1e4;
+}
+function polyCentre(pts){var la=0,ln=0;pts.forEach(function(p){la+=p[0];ln+=p[1]});return[la/pts.length,ln/pts.length]}
+function fieldAround(ll,areaHa,rnd){
+  var a=0.6+rnd()*1.0,s=Math.sqrt(areaHa*1e4),w=s*Math.sqrt(a),h=s/Math.sqrt(a),th=rnd()*Math.PI,cos=Math.cos(th),sin=Math.sin(th);
+  var c=[[-w/2,-h/2],[w/2,-h/2],[w/2,h/2],[-w/2,h/2]].map(function(p){return[p[0]*(1+(rnd()-.5)*.12),p[1]*(1+(rnd()-.5)*.12)]});
+  var mlat=111320,mlng=111320*Math.cos(ll[0]*Math.PI/180);
+  var pts=c.map(function(p){var x=p[0]*cos-p[1]*sin,y=p[0]*sin+p[1]*cos;return[ll[0]+y/mlat,ll[1]+x/mlng]});
+  var k=Math.sqrt(areaHa/Math.max(1e-9,polyAreaHa(pts)));
+  return pts.map(function(p){return[ll[0]+(p[0]-ll[0])*k,ll[1]+(p[1]-ll[1])*k]});
+}
+function grField(g){
+  if(g.field)return g.field;if(!g.ll)g.ll=grPlace(g);if(!g.ll)return null;
+  g.field=fieldAround(g.ll,g.kmlArea,grRng(grHash('fld'+g.id)));return g.field;
+}
+function isoPoly(g){
+  if(!g.iso)return null;var f=grField(g),c=polyCentre(f),r=Math.sqrt(g.kmlArea*1e4)/2,nb=30,dist=r+g.iso.dist+nb,b=g.iso.brg*Math.PI/180;
+  var mlat=111320,mlng=111320*Math.cos(c[0]*Math.PI/180),cc=[c[0]+Math.cos(b)*dist/mlat,c[1]+Math.sin(b)*dist/mlng];
+  return fieldAround(cc,0.35,grRng(grHash('iso'+g.id)));
+}
+
+// ── distribution: BRBN sale counters, licensed dealers, FPOs (lot-level QR)
 function grDistrib(g){
   if(g._dist!==undefined)return g._dist;
   getFPOs();
-  var kg=BAG_KG[g.crop]||30,fp=FPO_BY_DIST[g.d]||[],rnd=grRng(grHash('dist'+g.id));
-  if(g.prog==='R25'){
-    var bags=Math.max(1,Math.floor(g.dispQ*100/kg)),sold=Math.min(bags,Math.round(g.soldQ*100/kg));
-    var a=fp.slice().sort(function(x,y){return grHash(g.id+x.id)-grHash(g.id+y.id)}),al=[],start=1;
-    var nF=Math.min(a.length,rnd()<.45?2:1),fShare=0.6+rnd()*0.3,s1=nF===2?Math.round(fShare*(0.4+rnd()*0.2)*100)/100:fShare;
-    al.push({type:'FPO',id:a[0].id,block:a[0].block,share:s1});
-    if(nF===2)al.push({type:'FPO',id:a[1].id,block:a[1].block,share:Math.round((fShare-s1)*100)/100});
-    var left=1-al.reduce(function(s,x){return s+x.share},0);
-    if(left>0.05){var pacs=rnd()<.5;al.push({type:pacs?'PACS':'Dealer',id:pacs?'PACS-'+grD3(g.d)+'-'+grPad(grHash(g.id+'p')%900+100,3):g.dealer,block:g.block,share:left})}
-    else al[al.length-1].share+=left;
-    var bagsLeft=bags,soldLeft=sold,farmLeft=g.farmers;
-    al.forEach(function(x,i){
-      var last=i===al.length-1;
-      x.bags=last?bagsLeft:Math.round(bags*x.share);bagsLeft-=x.bags;
-      x.sold=last?soldLeft:Math.min(x.bags,Math.round(sold*x.share));soldLeft-=x.sold;
-      x.farmers=last?farmLeft:Math.round(g.farmers*x.share);farmLeft-=x.farmers;
-      x.q=Math.round(x.bags*kg)/100;x.soldQ=Math.round(x.sold*kg)/100;
-      x.from=start;x.to=start+x.bags-1;start+=x.bags;
-      x.disp=grAdd(g.plan[9],Math.floor(rnd()*4));x.rcv=grAdd(x.disp,1+Math.floor(rnd()*3));
-      x.scans=Math.round(x.farmers*(0.35+rnd()*0.4));x.dbtPct=Math.round(70+rnd()*25);
-    });
-    g._dist={bags:bags,sold:sold,kg:kg,allocs:al,planned:false};
-  }else if(g.tag){
-    var b2=Math.max(1,Math.floor((g.procQ||0)*100/kg)),f0=fp.length?fp[grHash(g.id)%fp.length]:null;
-    g._dist={bags:b2,sold:0,kg:kg,planned:true,allocs:f0?[{type:'FPO',id:f0.id,block:f0.block,share:1,bags:b2,sold:0,farmers:0,q:Math.round(b2*kg)/100,soldQ:0,from:1,to:b2,disp:grAdd(g.plan[9],0),rcv:null,scans:0,dbtPct:0,planned:true}]:[]};
-  }else g._dist=null;
+  var kg=BAG_KG[g.crop]||30,fp=FPO_BY_DIST[g.d]||[],rnd=grRng(grHash('dist2'+g.id)),bl=BLOCKS[g.d]||[];
+  var mk=function(type){
+    if(type==='BRBN counter'){var bi=bl.length?Math.floor(rnd()*bl.length):-1;return{type:type,id:'BRBN-SC-'+grD3(g.d)+'-'+grPad(bi+1,2),block:bi>=0?bl[bi]:g.block,bIdx:bi}}
+    if(type==='Dealer'){var bj=bl.length?Math.floor(rnd()*bl.length):-1;return{type:type,id:g.dealer||('BR-'+grD3(g.d)+'-'+grPad(100+grHash(g.id+'d')%800,3)),block:bj>=0?bl[bj]:g.block,bIdx:bj}}
+    var f=fp[grHash(g.id+'f')%Math.max(1,fp.length)];return{type:'FPO',id:f?f.id:'FPO',block:f?f.block:g.block,bIdx:f?f.bIdx:-1};
+  };
+  if(!g.tag&&g.prog!=='R25'){g._dist=null;return null}
+  var qty=g.prog==='R25'?g.dispQ:(g.procQ||0),r1=rnd(),al=[mk('BRBN counter')];
+  if(r1<.75)al.push(mk('Dealer'));if(r1>.35)al.push(mk('FPO'));
+  var sh=al.map(function(){return 0.5+rnd()}),ss=sh.reduce(function(a,b){return a+b},0);
+  var qLeft=qty,sLeft=g.prog==='R25'?g.soldQ:0,fLeft=g.prog==='R25'?g.farmers:0;
+  al.forEach(function(x,i){
+    var last=i===al.length-1,f=sh[i]/ss;
+    x.q=last?Math.round(qLeft*10)/10:Math.round(qty*f*10)/10;qLeft-=x.q;
+    x.soldQ=last?Math.round(sLeft*10)/10:Math.min(x.q,Math.round((g.soldQ||0)*f*10)/10);sLeft-=x.soldQ;
+    x.farmers=last?fLeft:Math.round((g.farmers||0)*f);fLeft-=x.farmers;
+    x.bags=Math.round(x.q*100/kg);
+    x.planned=g.prog!=='R25';
+    x.disp=x.planned?g.plan[9]:grAdd(g.plan[9],Math.floor(rnd()*4));
+    x.scans=x.planned?0:Math.round(x.farmers*(0.3+rnd()*0.45));x.dbtPct=x.planned?0:Math.round(70+rnd()*25);
+  });
+  g._dist={q:Math.round(qty*10)/10,soldQ:Math.round((g.soldQ||0)*10)/10,kg:kg,bags:Math.round(qty*100/kg),planned:g.prog!=='R25',allocs:al};
   return g._dist;
 }
-function bagSerial(g,n){return g.lot+'/B'+grPad(n,4)}
-function bagPayload(g,n){return'BRBN:'+bagSerial(g,n)}
 function brbnParse(txt){
-  getGrowers();
-  var m=String(txt||'').toUpperCase().match(/BRBN\/[A-Z0-9]+\/[A-Z0-9]+\/[A-Z]{2}\/\d{4}(\/B\d{1,5})?/);
-  if(!m)return null;
-  var lot=m[0].replace(/\/B\d+$/,''),g=GR_BY_LOT[lot];if(!g)return null;
-  return{g:g,bag:m[1]?parseInt(m[1].slice(2),10):0};
-}
-function bagInfo(g,n){
-  var ds=grDistrib(g);if(!ds||!n||n>ds.bags)return null;
-  var a=ds.allocs.filter(function(x){return n>=x.from&&n<=x.to})[0];if(!a)return null;
-  var idx=n-a.from,sold=idx<a.sold,rnd=grRng(grHash(g.id+'bag'+n));
-  return{alloc:a,sold:sold,fid:sold?'••••••••'+grPad(grHash(g.id+'f'+n)%10000,4):'',date:sold&&a.rcv?grAdd(a.rcv,Math.floor(rnd()*Math.max(1,grDays(a.rcv,GR_ASOF)))):null,dbt:sold&&rnd()*100<a.dbtPct,scanned:sold&&rnd()<a.scans/Math.max(1,a.farmers)};
+  getGrowers();var m=String(txt||'').toUpperCase().match(/BRBN\/[A-Z0-9]+\/[A-Z0-9]+\/[A-Z]{2}\/\d{4}/);
+  if(!m)return null;var g=GR_BY_LOT[m[0]];return g?{g:g}:null;
 }
 
-// ── QR image (inline qrcode-generator, MIT) with text fallback
+// ── aggregates for the BRBN chain
+function brbnAgg(id){
+  getGrowers();var L=GR_BY_DIST[id]||[],a={n:L.length,kmlHa:0,steps:[0,0,0,0,0,0],seedKg:0,seedBad:0,inField:0,healthy:0,stress:0,iso:0,buyQ:0,paid:0,lots:0,distQ:0,soldQ:0,farmers:0,scans:0,ch:{}};
+  L.forEach(function(g){
+    a.kmlHa+=g.kmlArea;a.steps[brStep(g)]++;if(g.stage>=1&&g.seedIssued){a.seedKg+=g.seedIssued;if(Math.abs(g.seedIssued/g.seedReq-1)>0.15)a.seedBad++}
+    if(brStep(g)===2&&g.bad<0){a.inField++;var s=brSat(g).st;if(s==='healthy')a.healthy++;if(s==='stress')a.stress++;if(g.iso)a.iso++}
+    if(g.stage>=5&&g.rawQ){a.buyQ+=g.rawQ;a.paid+=g.paid?(g.netPay||g.payAmt||0):0}
+    if(g.tag)a.lots++;
+    var ds=grDistrib(g);if(ds&&!ds.planned){a.distQ+=ds.q;a.soldQ+=ds.soldQ;ds.allocs.forEach(function(x){a.farmers+=x.farmers;a.scans+=x.scans;a.ch[x.type]=(a.ch[x.type]||0)+x.q})}
+  });
+  a.kmlHa=Math.round(a.kmlHa*10)/10;return a;
+}
+
+// ── QR image (inline qrcode-generator, MIT) + enlarge
 function qrSVG(text,px){
   px=px||96;
   try{
@@ -4760,130 +4842,311 @@ function qrSVG(text,px){
     return'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 '+s+' '+s+'" width="'+px+'" height="'+px+'" shape-rendering="crispEdges" style="background:#fff;border-radius:4px;display:block"><path d="'+p+'" fill="#000"/></svg>';
   }catch(e){return'<div style="width:'+px+'px;height:'+px+'px;display:flex;align-items:center;justify-content:center;background:var(--bg);border:1px dashed var(--bd);border-radius:4px;font-size:7px;color:var(--t3);text-align:center;padding:4px;word-break:break-all">'+text+'</div>'}
 }
-
 function qrZoom(text){
   var o=document.getElementById('qrZoomOv');if(o)o.remove();
   o=document.createElement('div');o.id='qrZoomOv';o.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:99999;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;cursor:pointer';
   o.innerHTML='<div style="background:#fff;padding:16px;border-radius:10px">'+qrSVG(text,320)+'</div><div style="color:#fff;font:12px monospace">'+text.replace(/</g,'&lt;')+'</div><div style="color:#cbd5e1;font-size:11px">Scan with any phone camera · click anywhere to close</div>';
   o.onclick=function(){o.remove()};document.body.appendChild(o);
 }
-// ── aggregates
-function brbnAgg(id){
-  getGrowers();var L=GR_BY_DIST[id]||[],a={growers:L.length,rawQ:0,procQ:0,lots:0,passQ:0,tagged:0,bags:0,fpoBags:0,fpoSet:{},sold:0,soldQ:0,farmers:0,scans:0,dbt:0,godownBags:0};
-  L.forEach(function(g){
-    if(g.rawQ&&g.stage>=5){a.rawQ+=g.rawQ;a.lots++}if(g.procQ&&g.stage>=6)a.procQ+=g.procQ;if(g.tag){a.tagged++;a.passQ+=g.procQ||0}
-    var ds=grDistrib(g);if(!ds)return;a.bags+=ds.bags;
-    if(ds.planned){a.godownBags+=ds.bags;return}
-    ds.allocs.forEach(function(x){if(x.type==='FPO'){a.fpoBags+=x.bags;a.fpoSet[x.id]=1}a.sold+=x.sold;a.soldQ+=x.soldQ;a.farmers+=x.farmers;a.scans+=x.scans;a.dbt+=Math.round(x.farmers*x.dbtPct/100)});
-  });
-  a.fpos=Object.keys(a.fpoSet).length;a.scanPct=a.farmers?Math.round(a.scans/a.farmers*100):0;a.dbtPct=a.farmers?Math.round(a.dbt/a.farmers*100):0;
-  return a;
-}
-function fpoAgg(f){
-  getGrowers();var r={bags:0,sold:0,farmers:0,scans:0,lots:0,planned:0};
-  (GR_BY_DIST[f.d]||[]).forEach(function(g){var ds=grDistrib(g);if(!ds)return;ds.allocs.forEach(function(x){if(x.id!==f.id)return;if(x.planned){r.planned+=x.bags;return}r.bags+=x.bags;r.sold+=x.sold;r.farmers+=x.farmers;r.scans+=x.scans;r.lots++})});
-  r.scanPct=r.farmers?Math.round(r.scans/r.farmers*100):0;return r;
+function brbnToast(msg,bad){
+  var t=document.createElement('div');t.style.cssText='position:fixed;right:16px;bottom:16px;z-index:99998;max-width:340px;padding:9px 12px;border-radius:8px;font-size:11px;background:'+(bad?'#7f1d1d':'#064e3b')+';color:#fff;box-shadow:0 4px 16px rgba(0,0,0,.4)';
+  t.textContent=msg;document.body.appendChild(t);setTimeout(function(){t.remove()},4500);
 }
 
-// ── BRBN tab panel
-function brbnFlowStrip(a){
-  var N=[['🧑‍🌾','Growers',a.growers,grN(a.rawQ)+' q raw seed','#f59e0b'],['🏭','BRBN plant',a.lots+' lots',grN(a.procQ)+' q processed','#a78bfa'],['🔬','STL + tag',a.tagged+' lots',grN(a.bags)+' QR bags','#8b5cf6'],['🤝','FPO / PACS',a.fpos+' FPOs',grN(a.fpoBags)+' bags via FPO','#10b981'],['👨‍🌾','Farmers',grN(a.farmers),a.dbtPct+'% DBT · '+a.scanPct+'% scanned','#06b6d4']];
-  return'<div class="gr-flow" style="flex-wrap:nowrap;gap:2px">'+N.map(function(n,i){return(i?'<span class="ar" style="font-size:9px">›</span>':'')+'<div class="nd" style="flex:1;min-width:0;padding:4px 2px;border-color:'+n[4]+'55"><div style="font-size:13px">'+n[0]+'</div><div style="color:'+n[4]+'">'+n[1]+'</div><div style="font-size:11px;color:var(--tx)">'+n[2]+'</div><div style="font-weight:400;color:var(--t3)">'+n[3]+'</div></div>'}).join('')+'</div>';
-}
-function brbnQRPanel(d){
-  getFPOs();var a=brbnAgg(d.id),L=(GR_BY_DIST[d.id]||[]).filter(function(g){return g.lot}),h='';
-  h+='<div class="sc"><div class="mp-title"><div class="mp-icon" style="background:rgba(16,185,129,.15)">🔗</div><h3>QR Seed Traceability — '+d.n+grDemoBadge()+'</h3></div>';
-  var ga=grDist(d.id);
-  h+='<div style="font-size:9px;color:var(--t3);margin-bottom:6px">Every BRBN bag carries a QR that links back to the grower plot and forward to the FPO and the farmer who bought it. '+ga.n+' growers here · '+ga.syncPct+'% on SATHI · <a style="color:var(--gn);cursor:pointer" onclick="setModule(\'growers\')">Seed Grower Tracker ›</a></div>';
-  h+=brbnFlowStrip(a);
-  if(a.godownBags)h+='<div style="font-size:8px;color:var(--t3);margin-top:4px">+ '+grN(a.godownBags)+' tagged Kharif-2026 paddy bags in BRBN godown — FPO allocation planned for Kharif 2027.</div>';
-  var first=L.filter(function(g){return g.prog==='R25'})[0]||L.filter(function(g){return g.tag})[0]||L[0];
-  var def=first?(first.prog==='R25'?bagSerial(first,Math.max(1,Math.min(grDistrib(first).bags,3))):first.lot):'';
-  h+='<div style="display:flex;gap:4px;margin-top:8px"><input class="gr-in" id="brbnLotIn" style="margin:0;height:28px" value="'+def+'" placeholder="Scan or enter lot / bag QR (e.g. BRBN/PAT/R25/WH/0001/B0003)" onkeydown="if(event.key===\'Enter\')brbnTrace(this.value)"><button class="gr-btn pri" style="height:28px" onclick="brbnTrace(document.getElementById(\'brbnLotIn\').value)">Trace</button></div>';
-  h+='<div id="brbnTraceRes" style="margin-top:6px">'+(def?brbnTraceHTML(def):'')+'</div></div>';
-  // lots
-  h+='<div class="sc"><div class="sh">QR-tracked lots ('+L.length+') — click to trace</div><table class="gr-tbl"><tr><th>Lot</th><th>Crop</th><th>Channel</th><th>Sold</th><th>Scans</th></tr>';
-  L.forEach(function(g){
-    var ds=grDistrib(g),ch=ds?ds.allocs.map(function(x){return x.id}).join(', '):(g.bad>=0?'<span style="color:var(--rd)">rejected</span>':'<span style="color:var(--t3)">at plant · '+GR_STAGES[g.stage].k.toUpperCase()+'</span>');
-    var sold=ds&&!ds.planned?Math.round(ds.sold/ds.bags*100)+'%':ds?'godown':'—',sc=ds&&!ds.planned?ds.allocs.reduce(function(s,x){return s+x.scans},0):'—';
-    h+='<tr class="ck" onclick="brbnTrace(\''+g.lot+'\')"><td style="font-family:monospace;font-size:8px">'+g.lot.replace('BRBN/','')+'</td><td>'+GR_CROPS[g.crop].n.split(' ')[0]+'</td><td style="font-size:8px">'+ch+'</td><td>'+sold+'</td><td>'+sc+'</td></tr>';
-  });
-  h+='</table></div>';
-  // FPOs
-  h+='<div class="sc"><div class="sh">FPOs in the chain ('+(FPO_BY_DIST[d.id]||[]).length+')</div><table class="gr-tbl"><tr><th>FPO</th><th>Block</th><th>Members</th><th>Bags in</th><th>Sold</th><th>Farmer scans</th></tr>';
-  (FPO_BY_DIST[d.id]||[]).forEach(function(f){var r=fpoAgg(f);h+='<tr><td style="font-family:monospace;font-size:8px">'+f.id+'</td><td>'+f.block+'</td><td>'+grN(f.members)+' <span style="color:var(--t3)">('+f.women+'% W)</span></td><td>'+grN(r.bags)+(r.planned?' <span style="color:var(--t3)">+'+r.planned+' planned</span>':'')+'</td><td>'+grN(r.sold)+'</td><td style="color:'+(r.scanPct>=60?'var(--gn)':'var(--or)')+'">'+(r.farmers?r.scanPct+'%':'—')+'</td></tr>'});
-  h+='</table><div style="font-size:8px;color:var(--t3);margin-top:4px">Map: amber lines = grower → BRBN processing hub, green lines = hub → FPO (width = bags). Click a dot or FPO for its trace.</div></div>';
-  h+='<div class="sc" style="border:none">'+simNote('Lots, bags, FPO allocations and farmer sales are a deterministic demo set built on the grower records. Production: BRBN dispatch challans + FPO receipt scans + DBT seed-subsidy records, synced to SATHI.')+'</div>';
-  return h;
-}
-function brbnOpen(lot){setModule('brbn');if(!sel)return;brbnTrace(lot);var el=document.getElementById('brbnTraceRes');if(el&&el.scrollIntoView)el.scrollIntoView({block:'start'})}
-function brbnTrace(txt){
-  var el=document.getElementById('brbnTraceRes');
-  if(!el){renderBrbnTrace(txt);return}
-  el.innerHTML=brbnTraceHTML(txt);
-  var inp=document.getElementById('brbnLotIn');if(inp&&txt)inp.value=String(txt).trim();
-}
-function renderBrbnTrace(txt){
-  var p=brbnParse(txt);
-  var h='<div class="sc"><div style="display:flex;align-items:center;gap:6px"><div style="cursor:pointer;font-size:16px" onclick="renderDetail()" title="Back">←</div><div><h2>QR Trace</h2><div class="zn">Grower → BRBN → FPO → farmer</div></div></div></div><div class="sc">'+brbnTraceHTML(txt)+'</div>';
-  grSetRight(h);
-}
-function brbnStep(icon,title,lines,col,state){
-  var dot=state==='done'?col:state==='bad'?'#ef4444':state==='plan'?'transparent':'#f59e0b';
-  return'<div style="display:flex;gap:8px"><div style="display:flex;flex-direction:column;align-items:center;width:18px"><div style="width:18px;height:18px;border-radius:50%;background:'+(state==='plan'?'var(--bg)':dot+'22')+';border:2px solid '+(state==='plan'?'var(--bd)':dot)+';display:flex;align-items:center;justify-content:center;font-size:9px">'+icon+'</div><div style="flex:1;width:2px;background:var(--bd);min-height:8px"></div></div><div style="flex:1;padding-bottom:7px;font-size:9px;line-height:1.5"><b style="color:'+(state==='plan'?'var(--t3)':'var(--tx)')+'">'+title+'</b><div style="color:var(--t3)">'+lines+'</div></div></div>';
-}
-function brbnTraceHTML(txt){
-  var p=brbnParse(txt);
-  if(!p)return'<div class="ic" style="border-left:3px solid var(--rd);font-size:9px"><b style="color:var(--rd)">Not found</b> — "'+String(txt||'').replace(/</g,'&lt;').slice(0,60)+'" is not a BRBN lot or bag QR in this dataset. Format: BRBN/&lt;DIST&gt;/&lt;PROG&gt;/&lt;CROP&gt;/&lt;nnnn&gt;[/B&lt;nnnn&gt;]</div>';
-  var g=p.g,ds=grDistrib(g),cm=GR_CROPS[g.crop],bi=p.bag?bagInfo(g,p.bag):null,h='';
-  var head=p.bag?bagSerial(g,p.bag):g.lot,qrTxt=p.bag?bagPayload(g,p.bag):'BRBN:'+g.lot;
-  h+='<div style="display:flex;gap:8px;align-items:flex-start;padding:7px;background:var(--bg);border:1px solid var(--bd);border-radius:6px;margin-bottom:6px"><div style="cursor:zoom-in" title="Enlarge to scan with a phone" onclick="qrZoom(\''+qrTxt+'\')">'+qrSVG(qrTxt,104)+'<div style="font-size:7px;color:var(--t3);text-align:center;margin-top:2px">tap to enlarge</div></div>'+'<div style="flex:1;font-size:9px;line-height:1.6"><div style="font-family:monospace;font-weight:800;font-size:10px">'+head+'</div>'+cm.n+' · '+g.variety+' · '+g.cls+' ('+g.tagColour+' tag)<br>'+(g.tag?'<span style="color:var(--gn)">✅ Certified</span> · tag '+g.tag+'<br>Valid until '+grFmt(g.validTill):g.bad>=0?'<span style="color:var(--rd)">✗ '+GR_STAGES[g.bad].n+' — failed, not for sale</span>':'<span style="color:var(--or)">⏳ Not yet certified — '+GR_STAGES[g.stage].n+'</span>')+(ds?'<br>'+grN(ds.bags)+' bags × '+ds.kg+' kg in lot':'')+'</div></div>';
-  if(p.bag&&ds&&p.bag>ds.bags)h+='<div class="ic" style="border-left:3px solid var(--rd);font-size:9px">Bag B'+grPad(p.bag,4)+' does not exist — this lot has '+ds.bags+' bags. Possible counterfeit label: report to BSSOCA.</div>';
-  if(bi)h+='<div class="ic" style="border-left:3px solid '+(bi.sold?'#06b6d4':'#10b981')+';font-size:9px"><b>This bag:</b> '+(bi.sold?'sold by '+bi.alloc.id+' to farmer <span style="font-family:monospace">'+bi.fid+'</span> on '+grFmt(bi.date)+' · DBT '+(bi.dbt?'<span style="color:var(--gn)">credited</span>':'<span style="color:var(--or)">pending</span>')+(bi.scanned?' · farmer scanned QR ✓':''):bi.alloc.planned?'in BRBN godown — planned for '+bi.alloc.id:'in stock at '+bi.alloc.type+' '+bi.alloc.id+' ('+bi.alloc.block+')')+'</div>';
-  var P=g.plan,dn=function(i){return i<=g.stage&&!(g.notSown&&i>=2)};
-  h+=brbnStep('🌱',g.srcCls+' seed (source)','Lot '+g.srcLot+' · verified '+grFmt(P[1]),'#94a3b8',dn(1)?'done':'plan');
-  h+=brbnStep('🧑‍🌾','Grower '+g.id,g.block+' block, '+g.dn+' · '+g.area+' ha · sown '+grFmt(g.sow)+' · AgriStack '+(g.fid?g.fid:'not seeded')+' · <a style="color:var(--gn);cursor:pointer" onclick="openGrower(\''+g.id+'\')">grower record ›</a>','#f59e0b',dn(2)?'done':'cur');
-  h+=brbnStep('🔎','Field inspections — BSSOCA','FI-1 '+grFmt(P[3])+' · FI-2 '+grFmt(P[4])+(g.bad===4?' · <span style="color:var(--rd)">rejected</span>':''),'#22c55e',g.bad===4?'bad':dn(4)?'done':'plan');
-  h+=brbnStep('🏭','BRBN processing plant',(dn(5)?g.rawQ+' q raw received '+grFmt(P[5])+(dn(6)?' · '+g.procQ+' q after cleaning/grading '+grFmt(P[6]):''):'expected '+grFmt(P[5])),'#a78bfa',dn(6)?'done':dn(5)?'cur':'plan');
-  h+=brbnStep('🔬','State Seed Testing Lab',(dn(7)||g.bad===7)?'Germination '+g.germ+'% (min '+cm.germ+'%) · purity '+g.purity+'% · '+grFmt(P[7]):'pending','#8b5cf6',g.bad===7?'bad':dn(7)?'done':'plan');
-  h+=brbnStep('🏷','Tag + bag QR (SATHI)',g.tag?g.tagColour+' tag '+g.tag+' · '+(ds?grN(ds.bags)+' bag QRs B0001–B'+grPad(ds.bags,4):'')+' · '+grFmt(P[8]):'not issued','#8b5cf6',g.tag?'done':'plan');
-  if(ds){
-    ds.allocs.forEach(function(x){
-      h+=brbnStep(x.type==='FPO'?'🤝':'🏪',(x.planned?'Planned → ':'Dispatched → ')+x.type+' '+x.id,x.block+' · '+grN(x.bags)+' bags ('+x.q+' q) · B'+grPad(x.from,4)+'–B'+grPad(x.to,4)+(x.planned?' · allocation for Kharif 2027 (May)':' · dispatched '+grFmt(x.disp)+' · receipt scanned '+grFmt(x.rcv)),'#10b981',x.planned?'plan':'done');
-    });
-    if(!ds.planned){
-      var f=ds.allocs.reduce(function(s,x){return s+x.farmers},0),sc=ds.allocs.reduce(function(s,x){return s+x.scans},0),db=ds.allocs.reduce(function(s,x){return s+Math.round(x.farmers*x.dbtPct/100)},0);
-      h+=brbnStep('👨‍🌾','Farmers',grN(ds.sold)+' of '+grN(ds.bags)+' bags sold to ~'+grN(f)+' farmers · DBT seed subsidy credited to '+grN(db)+' · '+grN(sc)+' farmers scanned the QR','#06b6d4',ds.sold>=ds.bags?'done':'cur');
-      var rows='';for(var n=1,k=0;n<=ds.bags&&k<5;n+=Math.max(1,Math.floor(ds.bags/6))){var b=bagInfo(g,n);if(b&&b.sold){rows+='<tr class="ck" onclick="brbnTrace(\''+bagSerial(g,n)+'\')"><td style="font-family:monospace;font-size:8px">B'+grPad(n,4)+'</td><td>'+b.alloc.id+'</td><td style="font-family:monospace;font-size:8px">'+b.fid+'</td><td>'+grFmt(b.date)+'</td><td>'+(b.dbt?'<span style="color:var(--gn)">✓</span>':'<span style="color:var(--or)">…</span>')+'</td></tr>';k++}}
-      if(rows)h+='<table class="gr-tbl" style="margin:2px 0 4px 26px;width:calc(100% - 26px)"><tr><th>Bag</th><th>Sold by</th><th>Farmer (AgriStack)</th><th>Date</th><th>DBT</th></tr>'+rows+'</table>';
-    }else h+=brbnStep('👨‍🌾','Farmers','Kharif 2027 sowing (seed in BRBN godown)','#06b6d4','plan');
-  }else h+=brbnStep('🚚','Dispatch → FPO → farmer','after certification','#10b981','plan');
-  h+='<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px"><button class="gr-btn" onclick="openGrower(\''+g.id+'\')">🧑‍🌾 Grower record</button>'+(g.tag?'<button class="gr-btn" onclick="grVerifyLot(\''+(p.bag?bagSerial(g,p.bag):g.lot)+'\')">📱 Farmer view (Seed QR)</button>':'')+'</div>';
-  return h;
+// ── NDVI chart (SVG)
+function ndviSVG(g,w,h,lang){
+  w=w||300;h=h||110;var S=ndviSeries(g);if(!S.length)return'';
+  var t0=S[0].d.getTime(),t1=Math.max(t0+864e5,S[S.length-1].d.getTime()),pl=24,pr=6,pt=8,pb=16;
+  var X=function(t){return pl+(t-t0)/(t1-t0)*(w-pl-pr)},Y=function(v){return pt+(1-v)*(h-pt-pb)};
+  var band='',up=[],lo=[];S.forEach(function(p){up.push(X(p.d.getTime())+','+Y(Math.min(.95,p.e*1.1)));lo.unshift(X(p.d.getTime())+','+Y(p.e*0.9))});
+  band='<polygon points="'+up.concat(lo).join(' ')+'" fill="rgba(148,163,184,.22)"/>';
+  var obs=S.filter(function(p){return!p.cl}),line=obs.map(function(p,i){return(i?'L':'M')+X(p.d.getTime()).toFixed(1)+' '+Y(p.v).toFixed(1)}).join(' ');
+  var col=SAT_COL[brSat(g).st]==='#a78bfa'?'#22c55e':SAT_COL[brSat(g).st]||'#22c55e';
+  var ax='';[0,.25,.5,.75,1].forEach(function(v){ax+='<line x1="'+pl+'" x2="'+(w-pr)+'" y1="'+Y(v)+'" y2="'+Y(v)+'" stroke="rgba(148,163,184,.15)"/><text x="2" y="'+(Y(v)+3)+'" font-size="7" fill="#94a3b8">'+v.toFixed(2)+'</text>'});
+  var mons=lang==='hi'?['जन','फ़र','मार्च','अप्रै','मई','जून','जुला','अग','सित','अक्टू','नव','दिस']:GR_MON,mt='';
+  var d=new Date(S[0].d.getFullYear(),S[0].d.getMonth()+1,1,12);while(d.getTime()<=t1){mt+='<text x="'+X(d.getTime())+'" y="'+(h-4)+'" font-size="7" fill="#94a3b8" text-anchor="middle">'+mons[d.getMonth()]+'</text>';d=new Date(d.getFullYear(),d.getMonth()+1,1,12)}
+  var dots=obs.map(function(p){return'<circle cx="'+X(p.d.getTime()).toFixed(1)+'" cy="'+Y(p.v).toFixed(1)+'" r="1.6" fill="'+col+'"/>'}).join('');
+  var cl=S.filter(function(p){return p.cl}).map(function(p){return'<text x="'+X(p.d.getTime()).toFixed(1)+'" y="'+(pt+6)+'" font-size="6" text-anchor="middle">☁</text>'}).join('');
+  return'<svg viewBox="0 0 '+w+' '+h+'" width="100%" style="display:block;max-width:'+w+'px">'+ax+band+'<path d="'+line+'" fill="none" stroke="'+col+'" stroke-width="1.6"/>'+dots+cl+mt+'</svg>';
 }
 
-// ── map: grower → BRBN hub → FPO flow (drilled district, BRBN tab)
+// ── map: fields, buy-back to BRBN, distribution to sale points; imagery when zoomed in
+function brbnImagery(on){
+  if(!BASE||!map)return;
+  if(on&&!map.hasLayer(BASE.sat)){BASE._auto=true;BASE.sat.setOpacity(1);map.addLayer(BASE.sat);if(map.hasLayer(BASE.dark))map.removeLayer(BASE.dark)}
+  else if(!on&&BASE._auto){BASE._auto=false;if(map.hasLayer(BASE.sat))map.removeLayer(BASE.sat);BASE.sat.setOpacity(.8);if(!map.hasLayer(BASE.dark))map.addLayer(BASE.dark)}
+}
+function brbnZoomField(g){
+  var f=grField(g);if(!f||!map)return;brbnImagery(true);
+  try{map.flyToBounds(L.polygon(f).getBounds().pad(g.iso?2.5:1.2),{maxZoom:17,duration:.6})}catch(e){}
+}
 function addBrbnFlow(lg,distId){
   getFPOs();var feat=BIHAR_GEO.features.find(function(f){return f.properties.id===distId});if(!feat)return;
-  var hub=[feat.properties.centroid_lat,feat.properties.centroid_lng],fb={};
+  var hub=[feat.properties.centroid_lat,feat.properties.centroid_lng],outs={};
   (GR_BY_DIST[distId]||[]).forEach(function(g){
-    if(!g.lot)return;if(!g.ll)g.ll=grPlace(g);
-    L.polyline([g.ll,hub],{color:'#f59e0b',weight:1.5,opacity:.7,dashArray:'4 3',interactive:false}).addTo(lg);
-    var ds=grDistrib(g);if(ds)ds.allocs.forEach(function(x){if(x.type==='FPO')fb[x.id]=(fb[x.id]||0)+x.bags});
-    var m=L.circleMarker(g.ll,{radius:6,weight:1,color:'rgba(10,15,25,.85)',fillColor:g.bad>=0?'#ef4444':grStageCol(g.stage),fillOpacity:.95});
-    m.bindTooltip('<b>'+g.lot+'</b><br>Grower '+g.id+'<br>'+GR_CROPS[g.crop].n+' · '+(g.bad>=0?'rejected':GR_STAGES[g.stage].n),{direction:'top'});
-    m.on('click',function(e){if(e&&e.originalEvent)L.DomEvent.stopPropagation(e.originalEvent);brbnTrace(g.lot)});
-    m.addTo(lg);
+    var f=grField(g);if(!f)return;var s=brSat(g),col=SAT_COL[s.st];
+    L.polygon(f,{color:g.kmlSrc!=='demo'?'#ffffff':col,weight:g.kmlSrc!=='demo'?2.5:1.5,fillColor:col,fillOpacity:.35}).bindTooltip('<b>'+g.id+'</b> · '+g.kmlArea+' ha (KML'+(g.kmlSrc!=='demo'?' uploaded':'')+')<br>'+GR_CROPS[g.crop].n+' · '+g.variety+'<br>'+BR_STEPS[brStep(g)].n,{sticky:true}).on('click',function(){brbnOpenGrower(g.id,true)}).addTo(lg);
+    var ip=isoPoly(g);if(ip)L.polygon(ip,{color:'#ef4444',weight:1.5,dashArray:'4 3',fillColor:'#ef4444',fillOpacity:.15}).bindTooltip('Same-crop field, other/unknown variety — '+g.iso.dist+' m from '+g.id+' (min '+g.iso.req+' m)',{sticky:true}).addTo(lg);
+    if(g.stage>=5&&g.rawQ)L.polyline([polyCentre(f),hub],{color:'#f59e0b',weight:1.4,opacity:.75,dashArray:'4 3',interactive:false}).addTo(lg);
+    var m=L.circleMarker(polyCentre(f),{radius:5.5,weight:1.5,color:col,fillColor:BR_STEPS[brStep(g)].c,fillOpacity:.95});
+    m.bindTooltip('<b>'+g.id+'</b><br>'+BR_STEPS[brStep(g)].ic+' '+BR_STEPS[brStep(g)].n+'<br>🛰 '+s.st,{direction:'top'});
+    m.on('click',function(e){if(e&&e.originalEvent)L.DomEvent.stopPropagation(e.originalEvent);brbnOpenGrower(g.id,true)});m.addTo(lg);
+    var ds=grDistrib(g);if(ds)ds.allocs.forEach(function(x){var o=outs[x.id]||(outs[x.id]={x:x,q:0,planned:true});o.q+=x.q;if(!x.planned)o.planned=false});
   });
-  var mx=Math.max.apply(null,Object.keys(fb).map(function(k){return fb[k]}).concat([1]));
-  (FPO_BY_DIST[distId]||[]).forEach(function(f){
-    var ll=fpoPlace(f);if(!ll)return;var bags=fb[f.id]||0,r=fpoAgg(f);
-    if(bags)L.polyline([hub,ll],{color:'#10b981',weight:2+6*bags/mx,opacity:.75,interactive:false}).addTo(lg);
-    var mk=L.marker(ll,{icon:L.divIcon({className:'',html:'<div style="width:18px;height:18px;border-radius:4px;background:#10b981;border:2px solid #fff;display:flex;align-items:center;justify-content:center;font-size:10px;box-shadow:0 1px 4px rgba(0,0,0,.6)">🤝</div>',iconSize:[18,18],iconAnchor:[9,9]})});
-    mk.bindTooltip('<b>'+f.id+'</b> · '+f.block+'<br>'+grN(f.members)+' members<br>'+grN(r.bags)+' bags in · '+grN(r.sold)+' sold · '+r.farmers+' farmers'+(r.planned?'<br>'+r.planned+' bags planned (Kharif 27)':''),{direction:'top'});
-    mk.addTo(lg);
+  var mx=Math.max.apply(null,Object.keys(outs).map(function(k){return outs[k].q}).concat([1]));
+  Object.keys(outs).forEach(function(k){
+    var o=outs[k],x=o.x,ll=x.type==='FPO'&&FPO_BY_ID[x.id]?fpoPlace(FPO_BY_ID[x.id]):grPlace({id:x.id+'@',d:distId,bIdx:x.bIdx});if(!ll)return;
+    var st={'BRBN counter':['🏪','#7c3aed'],'Dealer':['🏬','#3b82f6'],'FPO':['🤝','#10b981']}[x.type];
+    L.polyline([hub,ll],{color:'#06b6d4',weight:1.5+5*o.q/mx,opacity:o.planned?.35:.75,dashArray:o.planned?'2 4':null,interactive:false}).addTo(lg);
+    L.marker(ll,{icon:L.divIcon({className:'',html:'<div style="width:18px;height:18px;border-radius:4px;background:'+st[1]+';border:2px solid #fff;display:flex;align-items:center;justify-content:center;font-size:10px;box-shadow:0 1px 4px rgba(0,0,0,.6)">'+st[0]+'</div>',iconSize:[18,18],iconAnchor:[9,9]})}).bindTooltip('<b>'+x.type+' '+x.id+'</b> · '+x.block+'<br>'+Math.round(o.q*10)/10+' q '+(o.planned?'planned (Kharif 2027)':'received'),{direction:'top'}).addTo(lg);
   });
-  L.marker(hub,{icon:L.divIcon({className:'',html:'<div style="width:24px;height:24px;border-radius:6px;background:#7c3aed;border:2px solid #fff;display:flex;align-items:center;justify-content:center;font-size:13px;box-shadow:0 1px 6px rgba(0,0,0,.7)">🏭</div>',iconSize:[24,24],iconAnchor:[12,12]})}).bindTooltip('<b>BRBN processing hub</b> (schematic)<br>receives raw seed, cleans, grades, tags',{direction:'top'}).addTo(lg);
+  L.marker(hub,{icon:L.divIcon({className:'',html:'<div style="width:24px;height:24px;border-radius:6px;background:#f59e0b;border:2px solid #fff;display:flex;align-items:center;justify-content:center;font-size:13px;box-shadow:0 1px 6px rgba(0,0,0,.7)">🏭</div>',iconSize:[24,24],iconAnchor:[12,12]})}).bindTooltip('<b>BRBN buy-back &amp; processing</b> (schematic)<br>amber = seed bought back from growers · cyan = seed sent to sale points',{direction:'top'}).addTo(lg);
+}
+
+// ── BRBN tab: chain panel
+function brbnFlowStrip(a){
+  var N=[[a.n+' growers',a.kmlHa+' ha KML'],[grN(a.seedKg)+' kg',a.seedBad?a.seedBad+' qty mismatch':'qty matches area'],[a.inField+' fields',a.stress+' stress · '+a.iso+' isolation'],[grN(a.buyQ)+' q','₹'+(Math.round(a.paid/1e5*10)/10)+' L paid'],[a.lots+' lots','QR tagged'],[grN(a.distQ)+' q',grN(a.soldQ)+' q sold'],[grN(a.farmers)+' farmers',grN(a.scans)+' QR scans']];
+  var meta=BR_STEPS.concat([{n:'Farmers scan QR',ic:'📱',c:'#0ea5e9'}]);
+  return'<div style="display:grid;grid-template-columns:repeat(7,1fr);gap:2px">'+N.map(function(v,i){var on=BRBN_STEP===i;return'<div onclick="'+(i<6?'BRBN_STEP=(BRBN_STEP==='+i+'?-1:'+i+');renderDetail()':'')+'" style="cursor:'+(i<6?'pointer':'default')+';padding:4px 2px;border-radius:5px;border:1px solid '+(on?meta[i].c:meta[i].c+'44')+';background:'+(on?meta[i].c+'22':'var(--bg)')+';text-align:center;font-size:7px;line-height:1.35;min-width:0"><div style="font-size:12px">'+meta[i].ic+'</div><div style="color:'+meta[i].c+';font-weight:800">'+(i+1)+'. '+meta[i].n+'</div><div style="font-size:9px;font-weight:800;color:var(--tx)">'+v[0]+'</div><div style="color:var(--t3)">'+v[1]+'</div></div>'}).join('')+'</div>';
+}
+function brbnChainPanel(d){
+  getFPOs();var a=brbnAgg(d.id),L=(GR_BY_DIST[d.id]||[]).slice(),h='';
+  h+='<div class="sc"><div class="mp-title"><div class="mp-icon" style="background:rgba(245,158,11,.15)">🔗</div><h3>BRBN Seed Chain — '+d.n+grDemoBadge()+'</h3></div>';
+  h+='<div style="font-size:9px;color:var(--t3);margin-bottom:6px">BRBN enrols growers with their field KML → issues source seed → watches each field by satellite → buys the seed crop back → tests and QR-tags each lot → sells through BRBN counters, dealers and FPOs → farmers scan the lot QR.</div>';
+  h+=brbnFlowStrip(a);
+  h+='<div style="display:flex;gap:4px;margin-top:7px;flex-wrap:wrap"><button class="gr-btn pri" onclick="renderBrbnRegister(\''+d.id+'\')">＋ Enrol grower (upload KML)</button><input class="gr-in" id="brbnLotIn" style="margin:0;height:24px;flex:1;min-width:150px" placeholder="Scan / enter lot QR → farmer page" onkeydown="if(event.key===\'Enter\')farmerPage(this.value)"><button class="gr-btn" onclick="farmerPage(document.getElementById(\'brbnLotIn\').value)">📱 Open</button></div></div>';
+  var al=[];L.forEach(function(g){if(brStep(g)===2&&g.bad<0){var s=brSat(g);if(s.st==='stress')al.push({g:g,t:'NDVI '+s.n.v.toFixed(2)+' vs '+s.n.e.toFixed(2)+' expected ('+s.n.das+' DAS) — crop stress',c:'#ef4444',i:'🛰'});if(g.iso)al.push({g:g,t:'Isolation: same-crop field '+g.iso.dist+' m away (min '+g.iso.req+' m)',c:'#ef4444',i:'⚠'})}});
+  h+='<div class="sc"><div class="sh">🛰 Satellite alerts ('+al.length+')</div>';
+  if(!al.length)h+='<div style="font-size:9px;color:var(--gn)">✅ No crop-stress or isolation alerts on fields under watch</div>';
+  al.forEach(function(x){h+='<div class="ic" style="border-left:3px solid '+x.c+';font-size:9px;cursor:pointer" onclick="brbnOpenGrower(\''+x.g.id+'\',true)">'+x.i+' <b style="font-family:monospace;font-size:8px">'+x.g.id.replace('BRBN/SG/','')+'</b> · '+x.g.block+' — '+x.t+'</div>'});
+  h+='</div>';
+  var LL=BRBN_STEP>=0?L.filter(function(g){return brStep(g)===BRBN_STEP}):L;
+  LL.sort(function(x,y){return brStep(x)-brStep(y)||(x.id<y.id?-1:1)});
+  h+='<div class="sc"><div class="sh">Growers '+(BRBN_STEP>=0?'at step '+(BRBN_STEP+1)+' · '+BR_STEPS[BRBN_STEP].n+' <a style="color:var(--gn);cursor:pointer;text-transform:none" onclick="BRBN_STEP=-1;renderDetail()">show all</a>':'('+L.length+')')+' — click for the full chain</div><table class="gr-tbl"><tr><th>Grower</th><th>Block</th><th>Crop · variety</th><th>Step</th><th>Satellite</th></tr>';
+  LL.forEach(function(g){var st=brStep(g);h+='<tr class="ck" onclick="brbnOpenGrower(\''+g.id+'\',true)"><td style="font-family:monospace;font-size:8px">'+(g.kmlSrc!=='demo'?'⬆ ':'')+g.id.replace('BRBN/SG/','')+'</td><td>'+g.block+'</td><td>'+GR_CROPS[g.crop].n.split(' ')[0]+' · '+g.variety+'</td><td>'+(g.bad>=0?grPill('✗ '+(g.bad===4?'field rejected':'lab failed'),'#ef4444'):grPill(BR_STEPS[st].ic+' '+(st+1),BR_STEPS[st].c))+'</td><td>'+brSatPill(g)+'</td></tr>'});
+  if(!LL.length)h+='<tr><td colspan="5" style="color:var(--t3)">No growers at this step.</td></tr>';
+  h+='</table></div>';
+  var ch=Object.keys(a.ch);
+  h+='<div class="sc"><div class="sh">Distribution this rabi — by sale channel</div>';
+  if(!ch.length)h+='<div style="font-size:9px;color:var(--t3)">No lots distributed in '+d.n+' yet.</div>';
+  ch.forEach(function(k){var c={'BRBN counter':'#7c3aed','Dealer':'#3b82f6','FPO':'#10b981'}[k];h+='<div class="cb"><span class="cn" style="width:90px">'+{'BRBN counter':'🏪 BRBN counters','Dealer':'🏬 Licensed dealers','FPO':'🤝 FPOs'}[k]+'</span><div class="ct"><div class="cf" style="width:'+Math.round(a.ch[k]/Math.max(1,a.distQ)*100)+'%;background:'+c+'"></div></div><span class="cv" style="color:'+c+';width:60px;text-align:right">'+(Math.round(a.ch[k]*10)/10)+' q</span></div>'});
+  h+='<div style="font-size:8px;color:var(--t3);margin-top:4px">Map: coloured plots = grower fields (KML) by satellite status, red dashed = isolation risk, amber = buy-back to BRBN, cyan = seed to 🏪 counters / 🏬 dealers / 🤝 FPOs. Zoom into a field to switch to satellite imagery.</div></div>';
+  h+='<div class="sc" style="border:none">'+simNote('Grower fields, NDVI curves, seed issue, buy-back and sales are a deterministic demo set. Production: uploaded KMLs + Sentinel-2 NDVI per field (GEE / Sentinel Hub), BRBN issue & buy-back registers, PFMS, dispatch challans and sale-point PoS.')+'</div>';
+  return h;
+}
+
+// ── grower chain card
+function brStepCard(n,icon,title,body,state){
+  var col=state==='done'?'#10b981':state==='bad'?'#ef4444':state==='cur'?'#f59e0b':'var(--bd)';
+  return'<div style="display:flex;gap:8px"><div style="display:flex;flex-direction:column;align-items:center;width:22px"><div style="width:22px;height:22px;border-radius:50%;border:2px solid '+col+';background:'+(state==='plan'?'var(--bg)':'transparent')+';display:flex;align-items:center;justify-content:center;font-size:11px">'+icon+'</div><div style="flex:1;width:2px;background:var(--bd);min-height:10px"></div></div><div style="flex:1;padding-bottom:9px;font-size:9px;line-height:1.55;min-width:0"><div style="font-weight:800;color:'+(state==='plan'?'var(--t3)':'var(--tx)')+'">'+n+'. '+title+(state==='cur'?' <span style="color:#f59e0b;font-weight:600">· now</span>':'')+'</div><div style="color:var(--t2)">'+body+'</div></div></div>';
+}
+function brbnOpenGrower(gid,zoom){
+  getGrowers();var g=GR_BY_ID[gid];if(!g)return;
+  if(mod!=='brbn')setModule('brbn');
+  if(!sel||sel.id!==g.d||!drillDist){sel=D.find(function(x){return x.id===g.d});drillDown(g.d)}
+  if(zoom!==false)setTimeout(function(){brbnZoomField(g)},drillDist?50:700);
+  renderBrbnGrower(gid);
+}
+function renderBrbnGrower(gid){
+  var g=GR_BY_ID[gid];if(!g)return;var cm=GR_CROPS[g.crop],P=g.plan,st=brStep(g),s=brSat(g),ds=grDistrib(g),h='';
+  var dn=function(i){return i<=g.stage&&!(g.notSown&&i>=2)};
+  h+='<div class="sc"><div style="display:flex;align-items:center;gap:6px"><div style="cursor:pointer;font-size:16px" onclick="drillDown(\''+g.d+'\')" title="Back to district">←</div><div style="min-width:0"><h2 style="font-family:monospace;font-size:13px">'+g.id+'</h2><div class="zn">'+g.block+' block · '+g.dn+' · '+g.vc+'</div></div></div>';
+  h+='<div style="margin-top:5px;display:flex;gap:4px;flex-wrap:wrap">'+grPill(GR_PROG[g.prog].short,GR_PROG[g.prog].c)+grPill(cm.n+' · '+g.variety,'#22c55e')+grPill(g.cls,g.cls==='Foundation'?'#e2e8f0':'#3b82f6')+(g.bad>=0?grPill('✗ '+GR_STAGES[g.bad].n,'#ef4444'):grPill(BR_STEPS[st].ic+' '+BR_STEPS[st].n,BR_STEPS[st].c))+brSatPill(g)+'</div>';
+  h+='<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:6px"><button class="gr-btn" onclick="brbnZoomField(GR_BY_ID[\''+g.id+'\'])">🛰 Zoom to field</button>'+(g.tag?'<button class="gr-btn pri" onclick="farmerPage(\''+g.lot+'\')">📱 Farmer page</button>':'')+'<button class="gr-btn" onclick="openGrower(\''+g.id+'\')">SATHI record</button></div></div>';
+  if(g.alerts.length){h+='<div class="sc">';g.alerts.forEach(function(a){var c=a.sev==='high'?'var(--rd)':a.sev==='med'?'var(--or)':'var(--t3)';h+='<div class="ic" style="border-left:3px solid '+c+';font-size:9px">'+a.t+'</div>'});h+='</div>'}
+  h+='<div class="sc"><div class="sh">Seed chain</div>';
+  // 1 enrolment + KML
+  var dA=Math.round((g.kmlArea/g.area-1)*100);
+  h+=brStepCard(1,'📝','Enrolled · field KML registered','Agreement '+grFmt(P[0])+' · KML '+(g.kmlSrc==='demo'?'(demo boundary)':'<b>'+g.kmlSrc.replace(/</g,'&lt;')+'</b>')+' on '+grFmt(g.kmlDate)+'<br>KML area <b>'+g.kmlArea+' ha</b> vs declared '+g.area+' ha ('+(dA>=0?'+':'')+dA+'%) · variety <b>'+g.variety+'</b> ('+g.cls+')<div style="margin-top:3px"><button class="gr-btn" onclick="brbnPickKML(\''+g.id+'\')">⬆ '+(g.kmlSrc==='demo'?'Upload':'Replace')+' KML / KMZ</button></div>','done');
+  // 2 seed issue
+  var dev=g.seedIssued?Math.round((g.seedIssued/g.seedReq-1)*100):0,devOk=Math.abs(dev)<=15;
+  h+=brStepCard(2,'🌱','Source seed issued by BRBN',g.seedIssued?(grFmt(g.seedIssueDate)+' · '+g.srcCls+' seed lot <span style="font-family:monospace">'+g.srcLot+'</span><br>Issued <b>'+g.seedIssued+' kg</b> vs <b>'+g.seedReq+' kg</b> needed ('+g.kmlArea+' ha × '+g.seedRate+' kg/ha) '+(devOk?'<span style="color:var(--gn)">✓ matches</span>':'<span style="color:var(--rd)">'+(dev>0?'+':'')+dev+'% — check</span>')+'<br>Cost recovery: <b>'+g.seedCostMode+'</b>'+(g.seedCost?' · ₹'+grN(g.seedCost)+' (₹'+g.seedPrice+'/kg, indicative)':'')):'Pending — '+g.seedReq+' kg needed for '+g.kmlArea+' ha',g.stage>=1&&g.seedIssued?'done':'cur');
+  // 3 growing + satellite
+  var b3='';
+  if(g.notSown)b3+='No green-up detected in the KML field yet (planned sowing '+grFmt(g.sow)+').';
+  else{b3+='Sowing detected by satellite '+grFmt(g.sowDet)+' (sown '+grFmt(g.sow)+')';var nn=s.n;if(nn&&nn.das>=0)b3+='<br>Latest NDVI <b style="color:'+SAT_COL[s.st==='season'?'healthy':s.st]+'">'+nn.v.toFixed(2)+'</b> vs expected '+nn.e.toFixed(2)+' at '+nn.das+' DAS ('+grFmt(nn.d)+')'+(s.st==='season'?' · last pass before harvest':'')}
+  if(g.stressDas&&!g.notSown)b3+='<br><span style="color:'+(g.prog==='R26'?'var(--rd)':'var(--t3)')+'">Stress from ~'+g.stressDas+' DAS'+(g.prog==='R26'?'':' (recorded during season)')+'</span>';
+  if(g.iso)b3+='<br><span style="color:'+(g.prog==='R26'?'var(--rd)':'var(--t3)')+'">Isolation: same-crop field '+g.iso.dist+' m from boundary — IMSCS minimum '+g.iso.req+' m for '+g.cls.toLowerCase()+' '+cm.n.toLowerCase()+(g.prog==='R26'?'':' (cleared at FI)')+'</span>';
+  b3+='<div style="margin-top:4px;padding:4px;background:var(--bg);border:1px solid var(--bd);border-radius:5px">'+ndviSVG(g,300,100,'en')+'<div style="font-size:7px;color:var(--t3)">Sentinel-2 style 5-day passes (☁ = cloudy, skipped) · grey band = expected for '+cm.n.toLowerCase()+' at that crop age (modelled)</div></div>';
+  b3+='BSSOCA field inspections: FI-1 '+(dn(3)?grFmt(P[3])+' ✓':'due '+grFmt(P[3]))+' · FI-2 '+(g.bad===4?'<span style="color:var(--rd)">'+grFmt(P[4])+' rejected</span>':dn(4)?grFmt(P[4])+' ✓':'due '+grFmt(P[4]));
+  h+=brStepCard(3,'🛰','Growing — satellite watch + inspections',b3,g.bad===4?'bad':g.stage>=5?'done':g.stage>=2||g.stage>=1&&!g.notSown?'cur':'plan');
+  // 4 buy-back
+  var b4;
+  if(g.prog==='R26')b4='Expected '+grFmt(P[5])+' · ~'+Math.round(g.kmlArea*cm.y)+' q raw seed at '+cm.y+' q/ha · rate MSP ₹'+grN(grMsp(g))+' + '+Math.round(GR_PREMIUM*100)+'% premium';
+  else if(g.bad===4)b4='<span style="color:var(--rd)">Not bought back — field rejected at FI-2</span>';
+  else if(g.stage>=5)b4=grFmt(P[5])+' · <b>'+g.rawQ+' q</b> received · moisture '+g.moist+'% '+(g.moist<=12?'✓':'(dried to ≤12%)')+'<br>₹'+grN(grMsp(g))+' MSP + '+Math.round(GR_PREMIUM*100)+'% premium → ₹'+grN(g.payAmt)+(g.deduct?' − seed cost ₹'+grN(g.deduct):'')+' = <b>₹'+grN(g.netPay||g.payAmt)+'</b> '+(g.paid?'<span style="color:var(--gn)">paid via PFMS</span>':'<span style="color:var(--or)">PFMS pending '+g.payDays+' d</span>');
+  else b4='Expected '+grFmt(P[5]);
+  h+=brStepCard(4,'🏭','Bought back by BRBN',b4,g.bad===4?'bad':g.stage>=5?(g.paid||g.prog==='R25'?'done':'cur'):'plan');
+  // 5 processing, lab, lot QR
+  var b5=g.stage>=6?'Processed '+g.procQ+' q (cleaned, graded) '+grFmt(P[6])+' · lot <span style="font-family:monospace">'+g.lot+'</span>':'Processing after buy-back';
+  if(g.bad===7)b5+='<br><span style="color:var(--rd)">Lab: germination '+g.germ+'% below '+cm.germ+'% — lot rejected</span>';
+  else if(g.stage>=7)b5+='<br>Lab '+grFmt(P[7])+': germination <b>'+g.germ+'%</b> (min '+cm.germ+'%) · purity '+g.purity+'%';
+  if(g.tag)b5+='<div style="display:flex;gap:8px;align-items:center;margin-top:4px"><div style="cursor:zoom-in" onclick="qrZoom(\'BRBN:'+g.lot+'\')">'+qrSVG('BRBN:'+g.lot,76)+'</div><div>'+g.tagColour+' tag '+g.tag+' · '+grFmt(P[8])+'<br>Valid until '+grFmt(g.validTill)+'<br>One QR per lot · '+grN(ds?ds.bags:0)+' bags × '+(ds?ds.kg:0)+' kg</div></div>';
+  h+=brStepCard(5,'🏷','Processed, lab-tested, lot QR',b5,g.bad===7?'bad':g.tag?'done':g.stage>=5?'cur':'plan');
+  // 6 distribution
+  var b6='';
+  if(ds){ds.allocs.forEach(function(x){b6+=({'BRBN counter':'🏪','Dealer':'🏬','FPO':'🤝'}[x.type])+' <b>'+x.type+'</b> '+x.id+' ('+x.block+') · '+x.q+' q'+(x.planned?' — planned for Kharif 2027':' · sent '+grFmt(x.disp)+' · '+x.soldQ+' q sold')+'<br>'})}
+  else b6='After QR tagging';
+  h+=brStepCard(6,'🚚','Distributed to sale points',b6,ds&&!ds.planned?'done':ds?'cur':'plan');
+  // 7 farmers
+  var b7=ds&&!ds.planned?'<b>'+ds.soldQ+' q</b> bought by ~<b>'+grN(g.farmers)+'</b> farmers · DBT seed subsidy to '+grN(ds.allocs.reduce(function(s,x){return s+Math.round(x.farmers*x.dbtPct/100)},0))+' · <b>'+grN(ds.allocs.reduce(function(s,x){return s+x.scans},0))+'</b> farmers scanned the lot QR':ds?'Kharif 2027 sowing':'—';
+  if(g.tag)b7+='<div style="margin-top:3px"><button class="gr-btn pri" onclick="farmerPage(\''+g.lot+'\')">📱 What the farmer sees</button></div>';
+  h+=brStepCard(7,'📱','Farmers buy & scan',b7,ds&&!ds.planned?'done':'plan');
+  h+='</div>';
+  grSetRight(h);
+}
+
+// ── KML / KMZ upload
+function brbnPickKML(target){var inp=document.createElement('input');inp.type='file';inp.accept='.kml,.kmz';inp.onchange=function(){if(inp.files&&inp.files[0])brbnReadFile(inp.files[0],target)};inp.click()}
+async function kmzToText(buf){
+  var u8=new Uint8Array(buf),dv=new DataView(buf),dec=new TextDecoder();
+  var cd={};for(var j=u8.length-22;j>=0;j--){if(dv.getUint32(j,true)===0x06054b50){var off=dv.getUint32(j+16,true),cnt=dv.getUint16(j+10,true);for(var e=0;e<cnt&&off<u8.length-46;e++){if(dv.getUint32(off,true)!==0x02014b50)break;var nl=dv.getUint16(off+28,true),el=dv.getUint16(off+30,true),cl=dv.getUint16(off+32,true);cd[dec.decode(u8.subarray(off+46,off+46+nl))]=dv.getUint32(off+20,true);off+=46+nl+el+cl}break}}
+  for(var i=0;i<u8.length-30;i++){
+    if(dv.getUint32(i,true)!==0x04034b50)continue;
+    var method=dv.getUint16(i+8,true),csize=dv.getUint32(i+18,true),nlen=dv.getUint16(i+26,true),xlen=dv.getUint16(i+28,true);
+    var name=dec.decode(u8.subarray(i+30,i+30+nlen)),start=i+30+nlen+xlen;if(!csize&&cd[name])csize=cd[name];
+    if(!/\.kml$/i.test(name)){i=start+csize-1;continue}
+    var data=u8.subarray(start,start+csize);
+    if(method===0)return dec.decode(data);
+    if(method===8){if(typeof DecompressionStream==='undefined')throw new Error('browser cannot unzip KMZ — upload the .kml');return await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text()}
+    throw new Error('unsupported KMZ compression');
+  }
+  throw new Error('no .kml inside the KMZ');
+}
+async function brbnReadFile(file,target){
+  try{var txt=/\.kmz$/i.test(file.name)?await kmzToText(await file.arrayBuffer()):await file.text();brbnApplyKML(txt,file.name,target)}
+  catch(e){brbnToast('KML not read: '+(e&&e.message||e),true)}
+}
+function kmlParse(text){
+  var doc=new DOMParser().parseFromString(text,'application/xml');
+  if(doc.getElementsByTagName('parsererror').length)throw new Error('file is not valid KML');
+  var polys=doc.getElementsByTagNameNS('*','Polygon'),el=null;
+  if(polys.length){var ob=polys[0].getElementsByTagNameNS('*','outerBoundaryIs')[0]||polys[0];el=ob.getElementsByTagNameNS('*','coordinates')[0]}
+  if(!el)el=doc.getElementsByTagNameNS('*','coordinates')[0];
+  if(!el)throw new Error('no polygon in the KML');
+  var pts=el.textContent.trim().split(/\s+/).map(function(s){var a=s.split(',');return[parseFloat(a[1]),parseFloat(a[0])]}).filter(function(p){return isFinite(p[0])&&isFinite(p[1])});
+  if(pts.length>3&&pts[0][0]===pts[pts.length-1][0]&&pts[0][1]===pts[pts.length-1][1])pts.pop();
+  if(pts.length<3)throw new Error('polygon needs at least 3 points');
+  var nm=doc.getElementsByTagNameNS('*','name')[0];
+  return{pts:pts,name:nm?nm.textContent.trim():''};
+}
+function distOfPoint(ll){var f=BIHAR_GEO.features.find(function(f){return ringsOf(f.geometry).some(function(r){return inRing(ll[1],ll[0],r)})});return f?f.properties.id:null}
+function brbnApplyKML(txt,fname,target){
+  var k=kmlParse(txt),area=Math.round(polyAreaHa(k.pts)*100)/100,c=polyCentre(k.pts),inD=distOfPoint(c);
+  if(area<0.05||area>200)throw new Error('area '+area+' ha looks wrong — check the KML');
+  if(target==='new'){
+    if(!BRBN_REG)return;BRBN_REG.kml={pts:k.pts,name:fname,area:area,inD:inD};
+    if(inD!==BRBN_REG.distId)brbnToast('Field centre falls '+(inD?'in '+D.find(function(x){return x.id===inD}).n:'outside Bihar')+', not '+D.find(function(x){return x.id===BRBN_REG.distId}).n+' — check the KML',true);
+    renderBrbnRegister(BRBN_REG.distId);return;
+  }
+  var g=GR_BY_ID[target];if(!g)return;
+  if(inD!==g.d)brbnToast('Warning: KML centre is '+(inD?'in '+D.find(function(x){return x.id===inD}).n:'outside Bihar')+', grower is registered in '+g.dn,true);
+  g.field=k.pts;g.ll=c;g.kmlArea=area;g.kmlSrc=fname+(k.name?' · '+k.name:'');g.kmlDate=new Date();g.seedReq=Math.round(area*g.seedRate);g._nd=null;g.iso=g.iso||null;
+  grAlerts(g);GR_AGG={};brbnToast('KML loaded — '+area+' ha field for '+g.id);
+  if(drillDist===g.d)drillDown(g.d);renderBrbnGrower(g.id);setTimeout(function(){brbnZoomField(g)},120);
+}
+function renderBrbnRegister(distId){
+  var d=D.find(function(x){return x.id===distId});if(!BRBN_REG||BRBN_REG.distId!==distId)BRBN_REG={distId:distId,kml:null,crop:'wheat'};
+  var R=BRBN_REG,crops=['wheat','lentil','gram','mustard'],vs=function(c){var tmp={};var out=[];for(var i=0;i<40;i++){var v=grVariety(c,distId,grRng(i*7919+3));if(!tmp[v]&&v!=='—'){tmp[v]=1;out.push(v)}}return out};
+  var h='<div class="sc"><div style="display:flex;align-items:center;gap:6px"><div style="cursor:pointer;font-size:16px" onclick="brbnPreview(null);drillDown(\''+distId+'\')" title="Back">←</div><div><h2>Enrol seed grower</h2><div class="zn">'+d.n+' · Rabi 2026-27 seed production</div></div></div></div><div class="sc">';
+  h+='<div class="sh">1 · Field boundary (KML / KMZ)</div>';
+  if(R.kml)h+='<div class="ic" style="border-left:3px solid var(--gn);font-size:9px">✓ <b>'+R.kml.name.replace(/</g,'&lt;')+'</b> — '+R.kml.pts.length+' vertices · <b>'+R.kml.area+' ha</b>'+(R.kml.inD===distId?' · inside '+d.n:' · <span style="color:var(--rd)">outside '+d.n+'</span>')+'</div>';
+  h+='<div style="display:flex;gap:4px;margin-bottom:8px"><button class="gr-btn pri" onclick="brbnPickKML(\'new\')">⬆ '+(R.kml?'Replace':'Upload')+' KML / KMZ</button><button class="gr-btn" onclick="brbnDemoKML()">Use a demo boundary</button></div>';
+  h+='<div class="sh">2 · Seed to be produced</div><div style="font-size:8px;color:var(--t3)">Crop</div><select class="gr-in" id="brReg_crop" onchange="BRBN_REG.crop=this.value;renderBrbnRegister(\''+distId+'\')">'+crops.map(function(c){return'<option value="'+c+'"'+(c===R.crop?' selected':'')+'>'+GR_CROPS[c].n+'</option>'}).join('')+'</select>';
+  h+='<div style="font-size:8px;color:var(--t3)">Variety</div><select class="gr-in" id="brReg_var">'+vs(R.crop).map(function(v){return'<option>'+v+'</option>'}).join('')+'</select>';
+  h+='<div style="font-size:8px;color:var(--t3)">Class to produce</div><select class="gr-in" id="brReg_cls"><option>Certified</option><option>Foundation</option></select>';
+  h+='<div style="font-size:8px;color:var(--t3)">Declared area (ha)</div><input class="gr-in" id="brReg_area" type="number" step="0.1" min="0.2" value="'+(R.kml?R.kml.area:'')+'" placeholder="from KML if blank">';
+  h+='<div style="font-size:8px;color:var(--t3)">Seed cost recovery</div><select class="gr-in" id="brReg_cost"><option>Subsidised 50%</option><option>Free</option><option>Deducted from buy-back</option></select>';
+  if(R.kml)h+='<div style="font-size:9px;margin:4px 0">Source seed to issue: <b>'+Math.round(R.kml.area*GR_SEEDRATE[R.crop])+' kg</b> ('+R.kml.area+' ha × '+GR_SEEDRATE[R.crop]+' kg/ha)</div>';
+  h+='<button class="gr-btn pri" style="width:100%;height:28px;margin-top:4px" '+(R.kml?'':'disabled ')+'onclick="brbnRegister()">Enrol grower &amp; start satellite watch</button>';
+  if(!R.kml)h+='<div style="font-size:8px;color:var(--t3);margin-top:3px">Upload the field KML first (Google Earth / any GPS app polygon).</div>';
+  h+='</div>';
+  grSetRight(h);
+  brbnPreview(R.kml?R.kml.pts:null);
+}
+var BRBN_PREVIEW=null;
+function brbnPreview(pts){
+  if(BRBN_PREVIEW&&map){map.removeLayer(BRBN_PREVIEW);BRBN_PREVIEW=null}
+  if(!pts||!map)return;
+  BRBN_PREVIEW=L.polygon(pts,{color:'#facc15',weight:2.5,dashArray:'6 4',fillOpacity:.15}).bindTooltip('New field (KML) — not yet enrolled',{sticky:true}).addTo(map);
+  brbnImagery(true);try{map.flyToBounds(BRBN_PREVIEW.getBounds().pad(1.5),{maxZoom:17,duration:.6})}catch(e){}
+}
+function brbnDemoKML(){
+  var R=BRBN_REG;if(!R)return;var bl=BLOCKS[R.distId]||[],rnd=grRng(Date.now()%100000);
+  var ll=grPlace({id:'demo'+Date.now(),d:R.distId,bIdx:bl.length?Math.floor(rnd()*bl.length):-1});
+  var pts=fieldAround(ll,1+Math.round(rnd()*20)/10,rnd);
+  var kml='<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Placemark><name>Demo field</name><Polygon><outerBoundaryIs><LinearRing><coordinates>'+pts.concat([pts[0]]).map(function(p){return p[1].toFixed(6)+','+p[0].toFixed(6)+',0'}).join(' ')+'</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>';
+  try{brbnApplyKML(kml,'demo-field.kml','new')}catch(e){brbnToast(String(e.message||e),true)}
+}
+function brbnRegister(){
+  var R=BRBN_REG;if(!R||!R.kml)return;getGrowers();
+  var d=D.find(function(x){return x.id===R.distId}),d3=grD3(d.id),crop=(document.getElementById('brReg_crop')||{}).value||R.crop;
+  var sq=(GR_BY_DIST[d.id]||[]).filter(function(g){return g.prog==='R26'}).length+1,id;
+  do{id='BRBN/SG/R26/'+d3+'/'+grPad(sq++,4)}while(GR_BY_ID[id]);
+  var c=polyCentre(R.kml.pts),geo=genBlockGeo(d.id),bIdx=-1;
+  if(geo)geo.features.forEach(function(f,i){if(bIdx<0&&inRing(c[1],c[0],f.geometry.coordinates[0]))bIdx=i});
+  var area=parseFloat((document.getElementById('brReg_area')||{}).value)||R.kml.area,A=GR_ASOF,cls=(document.getElementById('brReg_cls')||{}).value||'Certified';
+  var sow=grAdd(new Date(),10),cm=GR_CROPS[crop];
+  var g={id:id,d:d.id,dn:d.n,prog:'R26',crop:crop,cls:cls,srcCls:cls==='Foundation'?'Breeder':'Foundation',block:bIdx>=0?BLOCKS[d.id][bIdx]:'—',bIdx:bIdx,vc:'Uploaded field',
+    area:Math.round(area*100)/100,variety:(document.getElementById('brReg_var')||{}).value||grVariety(crop,d.id,grRng(1)),sathi:'',fid:'',plan:[],stage:0,bad:-1,alerts:[],
+    srcLot:'to be issued',notSown:true,sow:sow,germ:undefined,purity:undefined,tagColour:cls==='Foundation'?'White':'Blue',sync:'pending',syncAt:null};
+  var t0=new Date();g.plan=[t0,grAdd(t0,5),grAdd(sow,15),grAdd(sow,cm.das1),grAdd(sow,cm.das2),grAdd(sow,cm.hv),grAdd(sow,cm.hv+12),grAdd(sow,cm.hv+50),grAdd(sow,cm.hv+62),new Date(2027,9,15,12)];
+  g.estQ=Math.round(R.kml.area*cm.y*cm.rec*10)/10;
+  g.field=R.kml.pts;g.ll=c;g.kmlArea=R.kml.area;g.kmlSrc=R.kml.name;g.kmlDate=t0;g.seedRate=GR_SEEDRATE[crop];g.seedReq=Math.round(g.kmlArea*g.seedRate);g.seedIssued=0;g.seedIssueDate=null;
+  g.seedCostMode=(document.getElementById('brReg_cost')||{}).value||'Subsidised 50%';g.seedPrice=GR_SRCPRICE[crop];g.seedCost=0;g.moist=undefined;g.sowDet=null;g.stressDas=0;g.stressK=1;g.ndviSeed=grHash('nd'+id);
+  brbnPreview(null);grAlerts(g);GROWERS.push(g);GR_BY_ID[id]=g;(GR_BY_DIST[d.id]=GR_BY_DIST[d.id]||[]).push(g);GR_AGG={};BRBN_REG=null;
+  sathiLog('ok','New grower '+id+' enrolled with KML ('+g.kmlArea+' ha) — queued for SATHI registration');
+  brbnToast('Enrolled '+id+' · satellite watch started');
+  sel=d;drillDown(d.id);renderBrbnGrower(id);setTimeout(function(){brbnZoomField(g)},150);
+}
+
+// ── farmer page after scanning the lot QR (Hindi default, English toggle)
+var FP_LANG='hi',FP_MAP=null;
+var FT={brand:['बिहार राज्य बीज निगम (BRBN)','Bihar Rajya Beej Nigam (BRBN)'],ok:['✅ असली प्रमाणित बीज','✅ Genuine certified seed'],notcert:['⚠ यह लॉट अभी प्रमाणित नहीं है — न खरीदें','⚠ This lot is not certified yet — do not buy'],failed:['✗ यह लॉट जाँच में असफल — न खरीदें','✗ This lot failed testing — do not buy'],
+  seed:['बीज की जानकारी','Seed details'],crop:['फसल','Crop'],variety:['किस्म','Variety'],cls:['श्रेणी','Class'],lot:['लॉट नं.','Lot no.'],germ:['अंकुरण','Germination'],purity:['शुद्धता','Purity'],tested:['जाँच तिथि','Tested on'],valid:['इस तिथि तक वैध','Valid until'],bag:['बोरी','Bag'],
+  advice:['बुवाई सलाह','Sowing advice'],grown:['यह बीज कहाँ उगाया गया','Where this seed was grown'],grower:['बीज उत्पादक','Seed grower'],block:['प्रखंड','Block'],district:['ज़िला','District'],area:['खेत','Field'],sown:['बुवाई','Sown'],harv:['कटाई / खरीद','Harvest / buy-back'],
+  satH:['उपग्रह से फसल की निगरानी (NDVI)','Satellite crop health (NDVI)'],satNote:['रेखा = इस खेत की फसल, धूसर पट्टी = अपेक्षित स्तर। हर 5 दिन पर उपग्रह चित्र।','Line = this field, grey band = expected level. A satellite pass every 5 days.'],
+  journey:['बीज की यात्रा','Seed journey'],j1:['बीज निगम ने उत्पादक को मूल बीज दिया','BRBN gave source seed to the grower'],j2:['खेत की सीमा (KML) दर्ज','Field boundary (KML) registered'],j3:['बुवाई — उपग्रह से पुष्टि','Sowing — confirmed by satellite'],j4:['प्रमाणन संस्था (BSSOCA) का खेत निरीक्षण','Field inspection by BSSOCA'],j5:['बीज निगम ने फसल वापस खरीदी','BRBN bought back the seed crop'],j6:['सफ़ाई, ग्रेडिंग व प्रयोगशाला जाँच','Cleaning, grading & lab test'],j7:['टैग व QR लगा','Tagged with QR'],j8:['बिक्री केंद्र पर पहुँचा','Reached the sale point'],
+  sale:['कहाँ मिलेगा','Where to buy'],help:['शिकायत / सहायता: किसान कॉल सेंटर 1800-180-1551 (निःशुल्क)','Complaints / help: Kisan Call Centre 1800-180-1551 (toll-free)'],demo:['डेमो डेटा','Demo data'],
+  st_healthy:['फसल स्वस्थ रही','Crop stayed healthy'],st_stress:['कुछ समय तनाव दिखा, निरीक्षण में पास','Some stress seen; passed inspection'],notfound:['यह QR बीज निगम के रिकॉर्ड में नहीं मिला — नकली हो सकता है। न खरीदें।','This QR is not in BRBN records — it may be fake. Do not buy.'],
+  kharif:['खरीफ 2027 बुवाई हेतु (अभी गोदाम में)','For Kharif 2027 sowing (now in BRBN godown)'],close:['बंद करें','Close']};
+var FCROP={wheat:['गेहूं','Wheat'],paddy:['धान','Paddy'],lentil:['मसूर','Lentil'],gram:['चना','Gram'],mustard:['सरसों','Mustard']};
+var FADV={wheat:['बीज दर 100 किग्रा/हेक्टेयर (पछेती बुवाई में 125), कतार 20 सेमी; समय पर बुवाई 25 नवंबर तक, पछेती 25 दिसंबर तक।','Seed rate 100 kg/ha (125 if late-sown), rows 20 cm; timely sowing by 25 Nov, late-sown by 25 Dec.'],
+  paddy:['नर्सरी हेतु 20–25 किग्रा/हेक्टेयर; 21–25 दिन की पौध की रोपाई करें।','Nursery 20–25 kg/ha; transplant 21–25-day-old seedlings.'],
+  lentil:['बीज दर 40 किग्रा/हेक्टेयर; अक्टूबर अंत से मध्य नवंबर तक बुवाई; राइज़ोबियम से उपचार करें।','Seed rate 40 kg/ha; sow late Oct to mid Nov; treat with Rhizobium.'],
+  gram:['बीज दर 75–80 किग्रा/हेक्टेयर; नवंबर में बुवाई; राइज़ोबियम से उपचार करें।','Seed rate 75–80 kg/ha; sow in November; treat with Rhizobium.'],
+  mustard:['बीज दर 5 किग्रा/हेक्टेयर; अक्टूबर में बुवाई; कतार 30–45 सेमी।','Seed rate 5 kg/ha; sow in October; rows 30–45 cm.']};
+var FTREAT=['बुवाई से पहले अनुशंसित फफूंदनाशी से बीजोपचार करें।','Treat seed with a recommended fungicide before sowing.'];
+function ft(k){var v=FT[k];return v?v[FP_LANG==='hi'?0:1]:k}
+function fpDate(t){if(!t)return'—';var m=FP_LANG==='hi'?['जन','फ़र','मार्च','अप्रै','मई','जून','जुला','अग','सित','अक्टू','नव','दिस']:GR_MON;return t.getDate()+' '+m[t.getMonth()]+' '+t.getFullYear()}
+function farmerPageClose(){if(FP_MAP){try{FP_MAP.remove()}catch(e){}FP_MAP=null}var o=document.getElementById('fpOv');if(o)o.remove()}
+function farmerPage(txt,lang){
+  if(lang)FP_LANG=lang;farmerPageClose();
+  var p=brbnParse(txt),hi=FP_LANG==='hi',I=hi?0:1,o=document.createElement('div');o.id='fpOv';
+  o.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:99990;display:flex;align-items:center;justify-content:center';
+  var h='<div style="width:380px;max-width:94vw;height:88vh;overflow:auto;background:#f8fafc;color:#0f172a;border-radius:18px;box-shadow:0 10px 40px rgba(0,0,0,.5);font-size:12px;line-height:1.5" onclick="event.stopPropagation()">';
+  h+='<div style="position:sticky;top:0;z-index:2;background:#065f46;color:#fff;padding:10px 12px;display:flex;align-items:center;gap:8px"><div style="font-size:18px">🌾</div><div style="flex:1;font-weight:800;font-size:12px">'+ft('brand')+'</div><button onclick="farmerPage(\''+String(txt||'').replace(/'/g,'')+'\',\''+(hi?'en':'hi')+'\')" style="border:1px solid #a7f3d0;background:transparent;color:#fff;border-radius:12px;padding:2px 9px;font-size:11px;cursor:pointer">'+(hi?'English':'हिंदी')+'</button><button onclick="farmerPageClose()" title="'+ft('close')+'" style="border:none;background:transparent;color:#fff;font-size:16px;cursor:pointer">✕</button></div>';
+  if(!p){h+='<div style="margin:14px;padding:14px;background:#fee2e2;border:1px solid #fca5a5;border-radius:10px;color:#991b1b;font-weight:700">'+ft('notfound')+'</div><div style="margin:0 14px;font-size:11px;color:#475569">'+String(txt||'').replace(/</g,'&lt;').slice(0,60)+'</div><div style="margin:14px;font-size:11px">'+ft('help')+'</div></div>'}
+  else{
+    var g=p.g,cm=GR_CROPS[g.crop],ds=grDistrib(g),P=g.plan,box=function(t,b){return'<div style="margin:10px 12px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px"><div style="font-weight:800;color:#065f46;margin-bottom:5px">'+t+'</div>'+b+'</div>'},row=function(k,v){return'<div style="display:flex;justify-content:space-between;gap:8px;border-bottom:1px dashed #e2e8f0;padding:2px 0"><span style="color:#64748b">'+k+'</span><b style="text-align:right">'+v+'</b></div>'};
+    var stat=g.tag?['#dcfce7','#166534',ft('ok')]:g.bad>=0?['#fee2e2','#991b1b',ft('failed')]:['#fef3c7','#92400e',ft('notcert')];
+    h+='<div style="margin:12px;padding:10px;border-radius:10px;background:'+stat[0]+';color:'+stat[1]+';font-weight:800;font-size:13px;text-align:center">'+stat[2]+'<div style="font-size:10px;font-weight:600;font-family:monospace;margin-top:2px">'+g.lot+'</div></div>';
+    var clsT=g.cls==='Foundation'?(hi?'आधार बीज (सफ़ेद टैग)':'Foundation (white tag)'):(hi?'प्रमाणित बीज (नीला टैग)':'Certified (blue tag)');
+    h+=box('🌱 '+ft('seed'),row(ft('crop'),FCROP[g.crop][I])+row(ft('variety'),g.variety)+row(ft('cls'),clsT)+row(ft('lot'),g.lot.replace('BRBN/',''))+(g.stage>=7||g.bad===7?row(ft('germ'),g.germ+'% '+(g.bad===7?'✗':'✓ (≥'+cm.germ+'%)'))+row(ft('purity'),g.purity+'%')+row(ft('tested'),fpDate(P[7])):'')+(g.validTill?row(ft('valid'),fpDate(g.validTill)):'')+(ds?row(ft('bag'),ds.kg+(hi?' किग्रा':' kg')):'')+(g.prog==='K26'?'<div style="margin-top:4px;color:#92400e;font-size:11px">'+ft('kharif')+'</div>':''));
+    h+=box('🧑‍🌾 '+ft('advice'),'<div>'+FADV[g.crop][I]+'</div><div style="color:#475569;margin-top:3px">'+FTREAT[I]+'</div>');
+    var sw=g.stressDas?ft('st_stress'):ft('st_healthy');
+    h+=box('🛰 '+ft('grown'),row(ft('grower'),g.id.replace('BRBN/SG/',''))+row(ft('block'),g.block+(g.vc&&g.vc!=='Uploaded field'?' · '+g.vc.replace('Seed village cluster',hi?'बीज ग्राम समूह':'Seed village cluster'):''))+row(ft('district'),g.dn)+row(ft('area'),g.kmlArea+(hi?' हेक्टेयर':' ha'))+row(ft('sown'),fpDate(g.sow))+(g.stage>=5?row(ft('harv'),fpDate(P[5])):'')+'<div id="fpMap" style="height:170px;border-radius:8px;margin-top:7px;background:#cbd5e1"></div><div style="margin-top:8px;font-weight:700;font-size:11px">'+ft('satH')+' — <span style="color:'+(g.stressDas?'#b45309':'#15803d')+'">'+sw+'</span></div><div style="background:#0f172a;border-radius:8px;padding:4px;margin-top:3px">'+ndviSVG(g,330,110,FP_LANG)+'</div><div style="font-size:10px;color:#64748b">'+ft('satNote')+'</div>');
+    var J=[[ft('j2'),g.kmlDate,true],[ft('j1'),g.seedIssueDate,!!g.seedIssued],[ft('j3'),g.sowDet,!!g.sowDet],[ft('j4'),P[4],g.stage>=4],[ft('j5'),P[5],g.stage>=5],[ft('j6'),P[7],g.stage>=7],[ft('j7'),P[8],!!g.tag]];
+    if(ds)ds.allocs.forEach(function(x){J.push([ft('j8')+': '+({'BRBN counter':hi?'बीज निगम बिक्री केंद्र':'BRBN sale counter','Dealer':hi?'लाइसेंसी विक्रेता':'Licensed dealer','FPO':hi?'किसान उत्पादक संगठन (FPO)':'FPO'}[x.type])+' '+x.id+', '+x.block,x.disp,!x.planned])});
+    h+=box('🗺 '+ft('journey'),J.map(function(j){return'<div style="display:flex;gap:7px;padding:3px 0"><div style="width:14px;height:14px;border-radius:50%;margin-top:2px;flex:none;background:'+(j[2]?'#16a34a':'#e2e8f0')+';color:#fff;font-size:9px;text-align:center;line-height:14px">'+(j[2]?'✓':'')+'</div><div style="flex:1"><div style="'+(j[2]?'':'color:#94a3b8')+'">'+j[0]+'</div><div style="font-size:10px;color:#64748b">'+fpDate(j[1])+'</div></div></div>'}).join(''));
+    h+='<div style="margin:10px 12px 4px;font-size:11px;color:#334155">📞 '+ft('help')+'</div><div style="margin:0 12px 14px;font-size:9px;color:#94a3b8">'+ft('demo')+' · BeejaMap · SATHI-linked lot</div></div>';
+  }
+  o.innerHTML=h;o.onclick=farmerPageClose;document.body.appendChild(o);
+  if(p){var g2=p.g,f=grField(g2);
+    try{if(f&&typeof L!=='undefined'){FP_MAP=L.map('fpMap',{zoomControl:false,attributionControl:true});FP_MAP.attributionControl.setPrefix(false);
+      L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Esri, Maxar'}).addTo(FP_MAP);
+      L.polygon(f,{color:'#facc15',weight:2.5,fillOpacity:.12}).addTo(FP_MAP);FP_MAP.fitBounds(L.polygon(f).getBounds().pad(.6),{maxZoom:18})}}catch(e){}
+  }
 }
 
 // ══════ MODULE SWITCH ══════
@@ -5111,7 +5374,7 @@ function renderDetail(){
   }
   // ── MODULE: BRBN SEED DISTRIBUTION TRACKER ──
   else if(mod==='brbn'){
-    html+=brbnQRPanel(d);
+    html+=brbnChainPanel(d);
     var brbn=simBRBN(d.id);
     var cropN={paddy:'Paddy',wheat:'Wheat',maize:'Maize',pulses:'Pulses'}[c];
     html+='<div class="sc"><div class="mp-title"><div class="mp-icon" style="background:rgba(124,58,237,.15)">🏭</div><h3>BRBN Distribution — '+cropN+'</h3></div>';
@@ -7006,7 +7269,6 @@ function verifySeed(){
   var distV=d?allV.filter(function(v){return v.districts.indexOf(d.id)>=0}):[];
   var verV=distV.length>0?distV[0]:allV[0];
   var _bp=brbnParse(lot);var gl=_bp?_bp.g:null;
-  if(gl&&_bp.bag){var _ds=grDistrib(gl);if(_ds&&_bp.bag>_ds.bags){res.innerHTML='<div style="padding:10px;background:rgba(239,68,68,.08);border:2px solid rgba(239,68,68,.3);border-radius:8px;margin-bottom:6px"><div style="font-size:13px;font-weight:800;color:var(--rd);text-align:center">⚠ SUSPECT LABEL</div><div style="font-size:9px;margin-top:4px;line-height:1.6">Lot '+gl.lot+' is genuine, but it has only '+_ds.bags+' bags — bag B'+grPad(_bp.bag,4)+' was never issued. This label may be copied onto spurious seed. Do not buy; report to BSSOCA / KCC 1800-180-1551.</div></div>'+grTraceMini(gl,_bp.bag);return}}
   if(gl&&gl.stage<8){res.innerHTML='<div style="padding:10px;background:rgba(245,158,11,.08);border:2px solid rgba(245,158,11,.3);border-radius:8px;margin-bottom:6px"><div style="font-size:13px;font-weight:800;color:var(--or);text-align:center">⚠ LOT NOT YET CERTIFIED</div><div style="font-size:9px;margin-top:4px;line-height:1.6">Lot '+gl.lot+' is registered on the SATHI chain but is at <b>'+(gl.bad>=0?GR_STAGES[gl.bad].n+' — failed':GR_STAGES[gl.stage].n)+'</b>. Seed from this lot must not be sold until it is tagged.</div></div>'+grTraceMini(gl);return}
   if(gl){var gv=(VARIETIES[GR_CROPS[gl.crop].vk]||[]).find(function(v){return v.name===gl.variety});if(gv)verV=gv}
   var isSuitable=d&&verV.districts.indexOf(d.id)>=0;
@@ -7020,7 +7282,7 @@ function verifySeed(){
   html+='<div style="padding:8px;background:rgba(16,185,129,.06);border:2px solid rgba(16,185,129,.2);border-radius:8px;margin-bottom:6px">';
   html+='<div style="text-align:center;font-size:13px;font-weight:800;color:#10b981;margin-bottom:4px">✅ GENUINE — Verified</div>';
   html+='<div style="font-size:10px;line-height:1.8">';
-  html+='<b>Lot #:</b> '+(gl?gl.lot+(_bp.bag?' · bag B'+grPad(_bp.bag,4):''):lot)+'<br>';
+  html+='<b>Lot #:</b> '+(gl?gl.lot:lot)+'<br>';
   html+='<b>Variety:</b> 🌾 '+verV.name+' ('+verV.code+')<br>';
   html+='<b>Crop:</b> '+(gl?GR_CROPS[gl.crop].n+' ('+GR_PROG[gl.prog].season+' seed crop)':c.charAt(0).toUpperCase()+c.slice(1)+' (Kharif 2026 seed crop)')+'<br>';
   html+='<b>Certified by:</b> BSSOCA &nbsp;|&nbsp; <b>Germination:</b> <span style="color:#10b981">'+(gl?gl.germ:90)+'%</span><br>';
@@ -7028,7 +7290,7 @@ function verifySeed(){
   html+='<b>Bag size:</b> 30 kg &nbsp;|&nbsp; <b>MRP:</b> ₹'+mrp+'/kg';
   html+='</div></div>';
 
-  if(gl)html+=grTraceMini(gl,_bp.bag);
+  if(gl)html+=grTraceMini(gl);
   // Variety suitability check
   html+='<div style="padding:8px;background:'+(isSuitable?'rgba(16,185,129,.06)':'rgba(245,158,11,.08)')+';border:1.5px solid '+(isSuitable?'rgba(16,185,129,.25)':'rgba(245,158,11,.3)')+';border-radius:8px;margin-bottom:6px">';
   html+='<div style="font-size:10px;font-weight:800;color:'+(isSuitable?'#10b981':'#f59e0b')+';margin-bottom:4px">'+(isSuitable?'✅ Right variety for '+distName:'⚠ Verify suitability for '+distName)+'</div>';
@@ -7356,7 +7618,7 @@ initMap();
       <div style="font-size:11px;font-weight:800;color:var(--tx);margin-bottom:4px">📚 Data provenance <span id="refAsOf" style="font-weight:400;color:var(--t3)"></span></div>
       <b style="color:var(--gn)">Live:</b> Open-Meteo weather incl. 30-day rain, soil moisture, fog &amp; cold nights (all 38 districts) · VIIRS NDVI (ORNL DAAC) &amp; NASA POWER soil wetness on district selection, with fallback · Agmarknet mandi prices (with key)<br>
       <b style="color:var(--cy)">December 2026 context:</b> Monsoon 2026 review (IMD) · rabi sowing as on 4 Dec 2026 (DA&amp;FW/UPAg) · KMS 2026-27 paddy procurement (Bihar)<br>
-      <b style="color:#f59e0b">Demo dataset:</b> BRBN seed growers, SATHI stages, bag QRs, FPO allocations &amp; farmer sales (replace with BRBN registry / SATHI API feed) · SATHI connector runs in Demo mode until NIC credentials are configured<br>
+      <b style="color:#f59e0b">Demo dataset:</b> BRBN seed growers, KML fields, per-field NDVI (modelled), seed issue, buy-back, lot QRs, sale-point allocations &amp; farmer sales (replace with BRBN registry / SATHI API feed) · SATHI connector runs in Demo mode until NIC credentials are configured<br>
       <b style="color:var(--cy)">Official reference (verified):</b> MSP KMS 2026-27 / RMS 2027-28 (PIB/CCEA) · Bihar production DES final 2024-25 · India production DA&amp;FW final 2025-26 · PMFBY in Bihar from Rabi 2026-27 · PM-KISAN 24th instalment · 44 KVKs · Krishi Input Anudan &amp; diesel subsidy rates · agri GI tags · district boundaries (Census 2011 = current 38)<br>
       <b style="color:var(--or)">Baseline (older vintage):</b> district area/production/yield table, district SRR/VRR estimates, soil N/P/K class, irrigation %, horticulture district split, block names<br>
       <b style="color:var(--rd)">Modelled / illustrative:</b> NDVI proxy, pest risk rules (on live weather), sowing calendar progress, yield-loss counterfactual, KrishiScore, scheme achievement, BRBN distribution, insurance enrolment &amp; payouts, officer KPIs, QR scan rates, farmer-voice analytics, block cells
