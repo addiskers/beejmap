@@ -4920,6 +4920,22 @@ function addBrbnFlow(lg,distId){
 }
 
 // ── BRBN tab: chain panel
+function brbnDemoLots(distId,n){
+  getGrowers();var L=(GR_BY_DIST[distId]||[]).filter(function(g){return g.tag}),r25=L.filter(function(g){return g.prog==='R25'}),k=L.filter(function(g){return g.prog!=='R25'});
+  var out=r25.slice(0,n);if(out.length<n)out=out.concat(k.slice(0,n-out.length));
+  if(out.length<n)out=out.concat(GROWERS.filter(function(g){return g.prog==='R25'&&g.d!==distId}).slice(0,n-out.length));
+  return out;
+}
+function brbnPrintTags(distId){
+  var d=D.find(function(x){return x.id===distId}),L=(GR_BY_DIST[distId]||[]).filter(function(g){return g.tag});if(!L.length)L=brbnDemoLots(distId,6);
+  var h='<!DOCTYPE html><html><head><meta charset="utf-8"><title>BRBN seed lot QR tags — '+d.n+'</title><style>body{font-family:system-ui,sans-serif;margin:16px;color:#0f172a}h1{font-size:16px;margin:0 0 4px}p{font-size:11px;color:#475569;margin:0 0 12px}.g{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.t{border:2px solid #065f46;border-radius:10px;padding:10px;text-align:center;break-inside:avoid}.t svg{margin:6px auto}.b{font-weight:800;color:#065f46;font-size:12px}.l{font:700 11px monospace;word-break:break-all}.s{font-size:10px;color:#334155;margin-top:3px}.w{display:inline-block;padding:1px 6px;border-radius:8px;font-size:9px;font-weight:800}@media print{button{display:none}}</sty'+'le></head><body>';
+  h+='<h1>BRBN seed lot QR tags — '+d.n+'</h1><p>Demo tags for BeejaMap. Scan with the BeejaMap scanner (📷 Scan seed QR) on the laptop camera, or type the lot number. <button onclick="print()">🖨 Print</button></p><div class="g">';
+  L.forEach(function(g){var ds=grDistrib(g);h+='<div class="t"><div class="b">बिहार राज्य बीज निगम · BRBN</div><div class="s">'+GR_CROPS[g.crop].n+' · <b>'+g.variety+'</b></div>'+qrSVG('BRBN:'+g.lot,170)+'<div class="l">'+g.lot+'</div><div class="s"><span class="w" style="background:'+(g.cls==='Foundation'?'#f1f5f9':'#dbeafe')+'">'+g.cls+' · '+g.tagColour+' tag</span></div><div class="s">Germination '+g.germ+'% · Purity '+g.purity+'%<br>Tested '+grFmt(g.plan[7])+' · Valid until '+grFmt(g.validTill)+(ds?'<br>Bag '+ds.kg+' kg':'')+'</div></div>'});
+  h+='</div></body></html>';
+  var w=null;try{w=window.open('','_blank')}catch(e){}
+  if(w&&w.document){w.document.open();w.document.write(h);w.document.close()}
+  else{var o=document.createElement('div');o.id='tagOv';o.style.cssText='position:fixed;inset:0;z-index:99992;background:#fff;overflow:auto';o.innerHTML='<div style="position:sticky;top:0;background:#065f46;color:#fff;padding:8px;text-align:right"><button onclick="document.getElementById(\'tagOv\').remove()" style="font-size:13px">✕ Close</button></div>'+h.replace(/^[\s\S]*<body>/,'').replace('</body></html>','');document.body.appendChild(o)}
+}
 function brbnFlowStrip(a){
   var N=[[a.n+' growers',a.kmlHa+' ha KML'],[grN(a.seedKg)+' kg',a.seedBad?a.seedBad+' qty mismatch':'qty matches area'],[a.inField+' fields',a.stress+' stress · '+a.iso+' isolation'],[grN(a.buyQ)+' q','₹'+(Math.round(a.paid/1e5*10)/10)+' L paid'],[a.lots+' lots','QR tagged'],[grN(a.distQ)+' q',grN(a.soldQ)+' q sold'],[grN(a.farmers)+' farmers',grN(a.scans)+' QR scans']];
   var meta=BR_STEPS.concat([{n:'Farmers scan QR',ic:'📱',c:'#0ea5e9'}]);
@@ -4931,7 +4947,14 @@ function brbnChainPanel(d){
   h+='<div style="font-size:9px;color:var(--t3);margin-bottom:6px">BRBN enrols growers with their field KML → issues source seed → watches each field by satellite → buys the seed crop back → tests and QR-tags each lot → sells through BRBN counters, dealers and FPOs → farmers scan the lot QR.</div>';
   h+=brbnFlowStrip(a);
   h+='<div style="display:flex;gap:5px;margin-top:8px"><button class="gr-btn pri" style="flex:1.4;height:40px;font-size:11px;line-height:1.25;background:#0e7490;border-color:#0e7490" onclick="scanOpen(\''+d.id+'\')">📷 Scan seed QR<div style="font-size:8px;font-weight:600;opacity:.85">grower → BRBN → FPO → farmer</div></button><button class="gr-btn" style="flex:1;height:40px;font-size:10px" onclick="renderBrbnRegister(\''+d.id+'\')">＋ Enrol grower<div style="font-size:8px;font-weight:600;opacity:.7">upload KML</div></button></div>';
-  h+='<div style="display:flex;gap:4px;margin-top:5px"><input class="gr-in" id="brbnLotIn" style="margin:0;height:24px;flex:1" placeholder="or type a lot no. → trace" onkeydown="if(event.key===\'Enter\')brbnScanResult(this.value)"><button class="gr-btn" onclick="brbnScanResult(document.getElementById(\'brbnLotIn\').value)">Trace</button></div></div>';
+  var demo=brbnDemoLots(d.id,3);
+  h+='<div style="font-size:8px;color:var(--t3);margin:6px 0 2px">Lot number (printed on the bag tag under the QR):</div><div style="display:flex;gap:4px"><input class="gr-in" id="brbnLotIn" style="margin:0;height:26px;flex:1;font-family:monospace" value="'+(demo[0]?demo[0].lot:'')+'" placeholder="e.g. BRBN/PAT/R25/WH/0001" onkeydown="if(event.key===\'Enter\')brbnScanResult(this.value)"><button class="gr-btn" style="height:26px" onclick="brbnScanResult(document.getElementById(\'brbnLotIn\').value)">🗺 Trace</button><button class="gr-btn pri" style="height:26px" onclick="farmerPage(document.getElementById(\'brbnLotIn\').value)">📱 Farmer view</button></div>';
+  if(demo.length){
+    h+='<div style="margin-top:8px;padding:7px;border:1px dashed rgba(16,185,129,.5);border-radius:8px;background:rgba(16,185,129,.05)"><div style="display:flex;align-items:center;gap:6px;margin-bottom:5px"><b style="font-size:9px;flex:1">🏷 Demo seed-bag tags — scan these QR codes (or click one)</b><button class="gr-btn" style="height:20px;padding:0 7px" onclick="brbnPrintTags(\''+d.id+'\')">🖨 Print / show QR tags</button></div><div style="display:grid;grid-template-columns:repeat('+demo.length+',1fr);gap:5px">';
+    demo.forEach(function(g){var ds=grDistrib(g);h+='<div style="background:#fff;color:#0f172a;border-radius:6px;padding:5px;text-align:center;min-width:0"><div style="font:800 7px sans-serif;color:#065f46;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">BRBN · '+GR_CROPS[g.crop].n.split(' ')[0]+' · '+g.variety+'</div><div style="cursor:zoom-in;display:flex;justify-content:center;margin:3px 0" onclick="qrZoom(\'BRBN:'+g.lot+'\')" title="Enlarge to scan with the camera">'+qrSVG('BRBN:'+g.lot,74)+'</div><div style="font:700 7px monospace;word-break:break-all">'+g.lot+'</div><div style="font-size:7px;color:#64748b">'+(ds&&!ds.planned?'on sale · '+ds.allocs.map(function(x){return x.type==='BRBN counter'?'counter':x.type}).join(', '):'in godown · Kharif 27')+'</div><div style="display:flex;gap:3px;margin-top:4px"><button class="gr-btn pri" style="flex:1;height:20px;padding:0 2px;font-size:8px;white-space:nowrap" onclick="farmerPage(\''+g.lot+'\')">📱 Farmer</button><button class="gr-btn" style="flex:1;height:20px;padding:0 2px;font-size:8px;white-space:nowrap;background:#e2e8f0;color:#0f172a;border-color:#cbd5e1" onclick="brbnScanResult(\''+g.lot+'\')">🗺 Route</button></div></div>'});
+    h+='</div><div style="font-size:7px;color:var(--t3);margin-top:4px">How to demo: click <b>📷 Scan seed QR</b> and hold one of these codes (on a phone or printout) to the laptop camera — or press <b>Demo scan</b> in the scanner. Farmer view = what the farmer sees on their phone; Route = grower → BRBN → FPO → farmers on the map.</div></div>';
+  }
+  h+='</div>';
   var al=[];L.forEach(function(g){if(brStep(g)===2&&g.bad<0){var s=brSat(g);if(s.st==='stress')al.push({g:g,t:'NDVI '+s.n.v.toFixed(2)+' vs '+s.n.e.toFixed(2)+' expected ('+s.n.das+' DAS) — crop stress',c:'#ef4444',i:'🛰'});if(g.iso)al.push({g:g,t:'Isolation: same-crop field '+g.iso.dist+' m away (min '+g.iso.req+' m)',c:'#ef4444',i:'⚠'})}});
   h+='<div class="sc"><div class="sh">🛰 Satellite alerts ('+al.length+')</div>';
   if(!al.length)h+='<div style="font-size:9px;color:var(--gn)">✅ No crop-stress or isolation alerts on fields under watch</div>';
@@ -5157,6 +5180,7 @@ function farmerPage(txt,lang){
     var J=[[ft('j2'),g.kmlDate,true],[ft('j1'),g.seedIssueDate,!!g.seedIssued],[ft('j3'),g.sowDet,!!g.sowDet],[ft('j4'),P[4],g.stage>=4],[ft('j5'),P[5],g.stage>=5],[ft('j6'),P[7],g.stage>=7],[ft('j7'),P[8],!!g.tag]];
     if(ds)ds.allocs.forEach(function(x){J.push([ft('j8')+': '+({'BRBN counter':hi?'बीज निगम बिक्री केंद्र':'BRBN sale counter','Dealer':hi?'लाइसेंसी विक्रेता':'Licensed dealer','FPO':hi?'किसान उत्पादक संगठन (FPO)':'FPO'}[x.type])+' '+x.id+', '+x.block,x.disp,!x.planned])});
     h+=box('🗺 '+ft('journey'),J.map(function(j){return'<div style="display:flex;gap:7px;padding:3px 0"><div style="width:14px;height:14px;border-radius:50%;margin-top:2px;flex:none;background:'+(j[2]?'#16a34a':'#e2e8f0')+';color:#fff;font-size:9px;text-align:center;line-height:14px">'+(j[2]?'✓':'')+'</div><div style="flex:1"><div style="'+(j[2]?'':'color:#94a3b8')+'">'+j[0]+'</div><div style="font-size:10px;color:#64748b">'+fpDate(j[1])+'</div></div></div>'}).join(''));
+    h+='<div style="margin:10px 12px 0"><button onclick="var l=\''+g.lot+'\';farmerPageClose();brbnScanResult(l)" style="width:100%;height:34px;border:none;border-radius:8px;background:#0e7490;color:#fff;font-weight:800;font-size:12px;cursor:pointer">🗺 '+(hi?'नक्शे पर बीज का रास्ता देखें':'See this seed\'s route on the map')+'</button></div>';
     h+='<div style="margin:10px 12px 4px;font-size:11px;color:#334155">📞 '+ft('help')+'</div><div style="margin:0 12px 14px;font-size:9px;color:#94a3b8">'+ft('demo')+' · BeejaMap · SATHI-linked lot</div></div>';
   }
   o.innerHTML=h;o.onclick=farmerPageClose;document.body.appendChild(o);
@@ -5288,7 +5312,7 @@ function ndviBlock(g,o){
 }
 
 // ══════ SCAN QR → TRACE: grower → BRBN → sale point (FPO / counter / dealer) → farmers, animated on the map ══════
-var TRACE_LYR=null,TRACE_T=[],SCAN_STREAM=null,SCAN_TIMER=null,SCAN_BUSY=false;
+var TRACE_LYR=null,TRACE_T=[],SCAN_STREAM=null,SCAN_TIMER=null,SCAN_BUSY=false,SCAN_AS='farmer';
 function brbnTraceClear(){TRACE_T.forEach(clearTimeout);TRACE_T=[];if(TRACE_LYR&&map)map.removeLayer(TRACE_LYR);TRACE_LYR=null;if(TRACE_HID&&blockMarkerLyr&&map&&!map.hasLayer(blockMarkerLyr))map.addLayer(blockMarkerLyr);TRACE_HID=false}
 function salePointLL(x,distId){return x.type==='FPO'&&FPO_BY_ID[x.id]?fpoPlace(FPO_BY_ID[x.id]):grPlace({id:x.id+'@',d:distId,bIdx:x.bIdx})}
 function traceFarmers(g,x,k){
@@ -5311,9 +5335,11 @@ function scanOpen(distId){
    +'<div style="position:absolute;width:190px;height:190px;border:2px solid rgba(16,185,129,.9);border-radius:12px;box-shadow:0 0 0 2000px rgba(0,0,0,.25)"></div><div id="scanLine" style="position:absolute;width:180px;height:2px;background:#34d399;box-shadow:0 0 8px #34d399;animation:scanmv 1.6s ease-in-out infinite"></div></div>'
    +'<div id="scanStatus" style="padding:7px 12px;font-size:10px;color:var(--t2);min-height:16px">Starting camera…</div>'
    +'<div style="padding:0 12px 12px;display:flex;flex-direction:column;gap:6px">'
+   +'<div style="display:flex;gap:4px;align-items:center;font-size:9px"><span style="color:var(--t3)">After scan show:</span><button id="scanAsF" class="gr-btn'+(SCAN_AS==='farmer'?' pri':'')+'" style="height:22px" onclick="SCAN_AS=\'farmer\';this.classList.add(\'pri\');document.getElementById(\'scanAsO\').classList.remove(\'pri\')">📱 Farmer view</button><button id="scanAsO" class="gr-btn'+(SCAN_AS==='officer'?' pri':'')+'" style="height:22px" onclick="SCAN_AS=\'officer\';this.classList.add(\'pri\');document.getElementById(\'scanAsF\').classList.remove(\'pri\')">🗺 Route on map</button></div>'
    +'<div style="display:flex;gap:5px"><button class="gr-btn pri" style="flex:1;height:30px" onclick="scanDemo(\''+(distId||'')+'\')">▶ Demo scan (BRBN lot)</button><button class="gr-btn" style="height:30px" onclick="scanStartCam()">📷 Camera</button><button class="gr-btn" style="height:30px" onclick="document.getElementById(\'scanFile\').click()">🖼 Photo</button></div>'
    +'<input type="file" id="scanFile" accept="image/*" style="display:none" onchange="if(this.files&&this.files[0])scanFileDecode(this.files[0])">'
    +'<div style="display:flex;gap:5px"><input class="gr-in" id="scanTxt" style="margin:0;height:28px" placeholder="or type lot no. e.g. BRBN/PAT/R25/WH/0001" onkeydown="if(event.key===\'Enter\')scanFound(this.value)"><button class="gr-btn" style="height:28px" onclick="scanFound(document.getElementById(\'scanTxt\').value)">Trace</button></div>'
+   +'<div style="font-size:8px;color:var(--t3)">Demo lots — tap to simulate scanning that bag:</div><div style="display:flex;gap:4px;flex-wrap:wrap">'+brbnDemoLots(distId||(sel&&sel.id)||'patna',4).map(function(g){return'<button class="gr-btn" style="height:22px;font-family:monospace;font-size:8px" onclick="scanFound(\'BRBN:'+g.lot+'\')">'+g.lot.replace('BRBN/','')+'</button>'}).join('')+'</div>'
    +'<div style="font-size:8px;color:var(--t3)">Works with a phone/laptop camera, a photo of the bag tag, or the lot number printed on it.</div></div></div>';
   o.onclick=scanClose;document.body.appendChild(o);scanStartCam();
 }
@@ -5363,7 +5389,7 @@ function scanClose(){scanStop();var o=document.getElementById('scanOv');if(o)o.r
 function scanFound(text){
   text=String(text||'').trim();if(!text)return;scanStop();
   scanStatus('✅ QR read: <b style="font-family:monospace">'+text.replace(/</g,'&lt;').slice(0,60)+'</b>','var(--gn)');
-  TRACE_T.push(setTimeout(function(){scanClose();brbnScanResult(text)},450));
+  TRACE_T.push(setTimeout(function(){scanClose();brbnScanResult(text);if(SCAN_AS==='farmer')TRACE_T.push(setTimeout(function(){farmerPage(text)},250))},450));
 }
 
 // ── trace result
